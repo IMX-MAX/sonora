@@ -18,6 +18,29 @@ const BAR_FILL: f32 = 0.7;
 const BAR_BLUR: Pixels = px(18.);
 const BAR_SATURATION: f32 = 1.8;
 
+/// The glass look: how far in from its edge a surface bends what is under it and how bright
+/// the light along that edge is, then how far it blurs, saturates and fills, all thinner than
+/// the frost so what passes under the pane stays recognisable through it.
+const LENS_RIM: Pixels = px(14.);
+const LENS_LIGHT: f32 = 0.55;
+const LENS_BLUR: Pixels = px(5.);
+const LENS_SATURATION: f32 = 1.5;
+const LENS_FILL: f32 = 0.35;
+
+/// Whether frosted surfaces are drawn as thick glass: a thin blur that the rim bends like the
+/// edge of a lens, with a line of light along it. It only shows where `blurring` does.
+pub fn glassy(cx: &App) -> bool {
+    cx.theme().glass && cx.theme().blur
+}
+
+/// Turns an element that already blurs its backdrop into a pane of thick glass.
+fn lens<E: Styled>(element: E) -> E {
+    element
+        .backdrop_blur(LENS_BLUR)
+        .backdrop_saturate(LENS_SATURATION)
+        .backdrop_lens(LENS_RIM, LENS_LIGHT)
+}
+
 /// Whether a surface that only frosts for the look of it should frost at all. A backdrop blur
 /// is the priciest thing the renderer does per frame, so the setting turns those off and each
 /// one falls back to a flat fill. The settings header and the fullscreen chrome frost whatever
@@ -33,9 +56,13 @@ pub fn blurring(cx: &App) -> bool {
 pub fn glass<E: Styled>(element: E, cx: &App) -> E {
     let theme = cx.theme();
 
-    element
+    let element = element
         .bg(theme.popover.opacity(GLASS_FILL))
-        .backdrop_blur(GLASS_BLUR)
+        .backdrop_blur(GLASS_BLUR);
+    match glassy(cx) {
+        true => lens(element),
+        false => element,
+    }
 }
 
 /// The fill shared by context menus and raised translucent panels. With blur disabled it
@@ -43,6 +70,7 @@ pub fn glass<E: Styled>(element: E, cx: &App) -> E {
 pub fn popover_fill(cx: &App) -> Hsla {
     let theme = cx.theme();
     match blurring(cx) {
+        true if glassy(cx) => theme.popover.opacity(LENS_FILL),
         true => theme.popover.opacity(POPOVER_FILL),
         false => theme.popover,
     }
@@ -53,9 +81,10 @@ pub fn popover_surface<E: Styled>(element: E, cx: &App) -> E {
     let element = element
         .bg(popover_fill(cx))
         .text_color(cx.theme().popover_foreground);
-    match blurring(cx) {
-        true => frost(element),
-        false => element,
+    match (blurring(cx), glassy(cx)) {
+        (true, true) => lens(frost(element)),
+        (true, false) => frost(element),
+        (false, _) => element,
     }
 }
 
@@ -67,10 +96,13 @@ pub fn popover_surface<E: Styled>(element: E, cx: &App) -> E {
 /// `blurring` first, since without the blur the text would sit on the bare page.
 pub fn bar_surface<E: Styled>(element: E, cx: &App) -> E {
     let theme = cx.theme();
-    element
-        .backdrop_blur(BAR_BLUR)
-        .backdrop_saturate(BAR_SATURATION)
-        .backdrop_tint(theme.popover.opacity(theme.opacity), BAR_FILL)
+    match glassy(cx) {
+        true => lens(element).backdrop_tint(theme.popover.opacity(theme.opacity), LENS_FILL),
+        false => element
+            .backdrop_blur(BAR_BLUR)
+            .backdrop_saturate(BAR_SATURATION)
+            .backdrop_tint(theme.popover.opacity(theme.opacity), BAR_FILL),
+    }
 }
 
 /// Blurs what is behind an element by the glass width and nothing more, for a hover fill

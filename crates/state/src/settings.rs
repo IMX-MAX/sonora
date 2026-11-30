@@ -726,6 +726,8 @@ struct Appearance {
     blur: bool,
     /// Whether a see-through window asks the platform to blur the desktop behind it.
     blur_window: bool,
+    /// Whether frosted surfaces are drawn as thick glass.
+    glass: bool,
     font_size: f32,
     transparent: bool,
     transparency: f32,
@@ -1065,6 +1067,7 @@ impl Default for Appearance {
             page_width: PageWidth::default().id().to_owned(),
             blur: true,
             blur_window: true,
+            glass: false,
             font_size: DEFAULT_FONT_SIZE,
             transparent: false,
             transparency: ui::BACKDROP_TRANSPARENCY,
@@ -1733,6 +1736,11 @@ impl AppSettings {
         self.values.appearance.blur_window
     }
 
+    /// Whether frosted surfaces are drawn as thick glass. See `ui::glassy`.
+    pub fn glass(&self) -> bool {
+        self.values.appearance.glass
+    }
+
     /// Whether opening the fullscreen view also puts the window into OS fullscreen.
     pub fn os_fullscreen(&self) -> bool {
         self.values.appearance.os_fullscreen
@@ -1764,6 +1772,7 @@ impl AppSettings {
             transparency: self.transparency(),
             blur: self.blur(),
             blur_window: self.blur_window(),
+            glass: self.glass(),
             tint: None,
             tint_secondary: None,
         }
@@ -2740,6 +2749,11 @@ impl AppSettings {
 
     pub fn set_blur(&mut self, blur: bool, cx: &mut Context<Self>) {
         self.values.appearance.blur = blur;
+        self.schedule_save(cx);
+    }
+
+    pub fn set_glass(&mut self, glass: bool, cx: &mut Context<Self>) {
+        self.values.appearance.glass = glass;
         self.schedule_save(cx);
     }
 

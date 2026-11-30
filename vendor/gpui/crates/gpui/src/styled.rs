@@ -624,6 +624,16 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Bends the blurred backdrop within `rim` of the element's edge and lights that edge by
+    /// `light`. See [`crate::BackdropLens`]. It takes [`Self::backdrop_blur`] to show.
+    fn backdrop_lens(mut self, rim: Pixels, light: f32) -> Self {
+        self.style().backdrop_lens = Some(crate::BackdropLens {
+            rim,
+            light: light.clamp(0., 1.),
+        });
+        self
+    }
+
     /// Sets the font weight of this element
     ///
     /// This value cascades to its child elements.

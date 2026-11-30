@@ -8,7 +8,7 @@ use crate::subscription::SingleSubscriberSet;
 use crate::taffy::TaffyLayoutEngine;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AtlasTile, AvailableSpace, Backdrop, BackdropTint, Background, BorderStyle,
+    AsyncWindowContext, AtlasTile, AvailableSpace, Backdrop, BackdropLens, BackdropTint, Background, BorderStyle,
     Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle, DEPTH_PREPASS,
     Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
     Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, Filter, FontId, Global,
@@ -5857,6 +5857,7 @@ impl Window {
         blur: Pixels,
         saturation: f32,
         tint: BackdropTint,
+        lens: Option<BackdropLens>,
     ) {
         self.invalidator.debug_assert_paint();
 
@@ -5886,6 +5887,8 @@ impl Window {
             tint: tint.color,
             tint_amount: tint.amount,
             saturation,
+            lens: lens.map_or(0., |lens| lens.rim.0 * scale_factor),
+            rim_light: lens.map_or(0., |lens| lens.light),
         });
     }
 

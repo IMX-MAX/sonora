@@ -1607,7 +1607,17 @@ struct Backdrop {
     tint: Hsla,
     tint_amount: f32,
     saturation: f32,
+    lens: f32,
+    rim_light: f32,
 }
+
+// How far the lens of a backdrop reads into the copy at its very edge, in rim widths, how far
+// apart it reads red and blue as a share of that, the direction its light comes from, and how
+// strong the sheen across the rim is next to the hairline along the edge.
+const LENS_REACH: f32 = 0.9;
+const LENS_FRINGE: f32 = 0.12;
+const LENS_LIGHT: vec2<f32> = vec2<f32>(-0.7071, -0.7071);
+const LENS_SHEEN: f32 = 0.18;
 
 struct BackdropVarying {
     @builtin(position) position: vec4<f32>,
@@ -1645,15 +1655,40 @@ fn vs_backdrop(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) i
 fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
     let backdrop = load_backdrop(input.backdrop_id);
     let position = input.position.xy;
-    let sampled = textureSample(t_sprite, s_sprite, position / globals.viewport_size);
     let distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing);
     let coverage = saturate(0.5 - distance);
+    // The lens: the rim is the rounded edge of a pane as thick as `lens`, whose slope steepens
+    // towards the edge as a sphere's does. A ray through it lands nearer the middle, so the
+    // copy is read that much further in along the edge's normal, red a little less far than
+    // blue, which fringes what the rim bends as glass does.
+    let depth = max(-distance, 0.0);
+    let rim = saturate(1.0 - depth / max(backdrop.lens, 0.001)) * step(0.001, backdrop.lens);
+    let across = vec2<f32>(
+        quad_sdf(position + vec2<f32>(1.0, 0.0), backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing)
+            - quad_sdf(position - vec2<f32>(1.0, 0.0), backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing),
+        quad_sdf(position + vec2<f32>(0.0, 1.0), backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing)
+            - quad_sdf(position - vec2<f32>(0.0, 1.0), backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing),
+    );
+    let normal = across / max(length(across), 0.0001);
+    let bend = 1.0 - sqrt(1.0 - rim * rim);
+    let shift = -normal * bend * backdrop.lens * LENS_REACH;
+    let red = textureSample(t_sprite, s_sprite, (position + shift * (1.0 - LENS_FRINGE)) / globals.viewport_size);
+    let green = textureSample(t_sprite, s_sprite, (position + shift) / globals.viewport_size);
+    let blue = textureSample(t_sprite, s_sprite, (position + shift * (1.0 + LENS_FRINGE)) / globals.viewport_size);
+    let sampled = vec4<f32>(red.r, green.g, blue.b, green.a);
     let luma = dot(sampled.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     let vivid = clamp(mix(vec3<f32>(luma), sampled.rgb, backdrop.saturation), vec3<f32>(0.0), vec3<f32>(sampled.a));
     let tint = hsla_to_rgba(backdrop.tint);
     let tinted = mix(vec4<f32>(vivid, sampled.a), vec4<f32>(tint.rgb * tint.a, tint.a), backdrop.tint_amount);
+    // The light the rim catches: a hairline along the edge, brightest where the edge faces the
+    // light and where it faces away from it, as a bevel lit from above shines at both ends,
+    // over a faint sheen that fades across the rim.
+    let facing = dot(normal, LENS_LIGHT);
+    let hairline = 1.0 - smoothstep(0.75, 2.5, depth);
+    let shine = hairline * (0.25 + 0.75 * facing * facing) + rim * rim * rim * LENS_SHEEN;
+    let lit = mix(tinted, vec4<f32>(1.0), saturate(shine * backdrop.rim_light) * step(0.001, backdrop.lens));
 
-    return tinted * coverage * backdrop.opacity;
+    return lit * coverage * backdrop.opacity;
 }
 
 /// The hole the blurred copy lands in: alpha alone, blended so the destination keeps `1 - k`

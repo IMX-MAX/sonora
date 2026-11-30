@@ -2616,6 +2616,11 @@ pub struct Backdrop {
     pub tint_amount: f32,
     /// How saturated the blurred copy comes out before the tint, 1 for as it was.
     pub saturation: f32,
+    /// How wide the rim that bends the copy like the edge of a lens is, in scaled pixels. Zero
+    /// leaves the copy flat.
+    pub lens: f32,
+    /// How bright the light caught along that rim is, from 0 to 1.
+    pub rim_light: f32,
 }
 
 impl Default for Backdrop {
@@ -2631,6 +2636,8 @@ impl Default for Backdrop {
             tint: Hsla::default(),
             tint_amount: 0.,
             saturation: 1.,
+            lens: 0.,
+            rim_light: 0.,
         }
     }
 }

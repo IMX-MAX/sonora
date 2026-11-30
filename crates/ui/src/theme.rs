@@ -130,6 +130,8 @@ pub struct Look {
     pub blur: bool,
     /// Whether a see-through window asks the platform to blur the desktop behind it.
     pub blur_window: bool,
+    /// Whether frosted surfaces are drawn as thick glass. See `ui::glassy`.
+    pub glass: bool,
     pub tint: Option<Hsla>,
     pub tint_secondary: Option<Hsla>,
 }
@@ -470,6 +472,8 @@ pub struct Theme {
     /// Whether a see-through window asks the platform to blur the desktop behind it. Only
     /// `ui::backdrop` reads it.
     pub blur_window: bool,
+    /// Whether frosted surfaces are drawn as thick glass. See `ui::glassy`.
+    pub glass: bool,
     pub tint: Option<Hsla>,
     /// The cover's runner-up hue, carried beside the lead tint for two-colour
     /// surfaces like the fullscreen ambient background. The selection itself stays single.
@@ -529,6 +533,7 @@ impl Theme {
             opacity: 1.,
             blur: false,
             blur_window: false,
+            glass: false,
             tint: None,
             tint_secondary: None,
         }
@@ -577,6 +582,7 @@ impl Theme {
             opacity: 1.,
             blur: false,
             blur_window: false,
+            glass: false,
             tint: None,
             tint_secondary: None,
         }
@@ -907,6 +913,7 @@ impl Theme {
         theme.transparent = look.transparent;
         theme.blur = look.blur;
         theme.blur_window = look.blur_window;
+        theme.glass = look.glass;
         theme.tint = look.tint;
         theme.tint_secondary = look.tint_secondary;
         theme
@@ -1100,6 +1107,7 @@ mod tests {
             transparency: 0.,
             blur: false,
             blur_window: false,
+            glass: false,
             tint: Some(TINT),
             tint_secondary: None,
         };

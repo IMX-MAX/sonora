@@ -87,6 +87,7 @@ enum Slot {
     Folders,
     Theme,
     Adaptive,
+    Glass,
     CommunityThemes,
     Icons,
     Corners,
@@ -1021,6 +1022,7 @@ impl SettingsView {
             Slot::SubsonicLibrary => (t!("settings-subsonic-library"), SharedString::default()),
             Slot::Theme => (t!("settings-theme"), t!("settings-theme-detail")),
             Slot::Adaptive => (t!("settings-adaptive"), t!("settings-adaptive-detail")),
+            Slot::Glass => (t!("settings-glass"), t!("settings-glass-detail")),
             Slot::CommunityThemes => (
                 t!("settings-theme-explore"),
                 t!("settings-theme-explore-detail"),
@@ -1338,6 +1340,7 @@ impl SettingsView {
             Slot::Folders => self.folders(cx),
             Slot::Theme | Slot::Icons | Slot::Corners => div().into_any_element(),
             Slot::Adaptive => self.adaptive_row(cx),
+            Slot::Glass => self.glass_row(cx),
             Slot::CommunityThemes => self.community_themes_row(cx),
             Slot::Ambient => self.ambient_row(cx),
             Slot::Visualizer => self.visualizer_row(cx),

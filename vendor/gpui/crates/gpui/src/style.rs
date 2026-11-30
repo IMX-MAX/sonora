@@ -304,6 +304,9 @@ pub struct Style {
     /// Saturate the blurred backdrop by this factor before the tint
     pub backdrop_saturation: Option<f32>,
 
+    /// Bend the blurred backdrop along the element's rim, as a pane of thick glass does
+    pub backdrop_lens: Option<BackdropLens>,
+
     /// Draw this element and its subtree offscreen, and put the result through these effects
     pub filter: LayerFilter,
 
@@ -380,6 +383,17 @@ pub struct BackdropTint {
     pub color: Hsla,
     /// How far the backdrop is mixed, from 0 for the plain blur to 1 for the colour alone.
     pub amount: f32,
+}
+
+/// The rim of a backdrop that reads as thick glass: within `rim` of the element's edge the
+/// blurred copy is bent towards the middle, the way the rounded edge of a lens bends what lies
+/// under it, its colours part slightly, and the edge catches a line of light.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BackdropLens {
+    /// How far in from the edge the bend reaches.
+    pub rim: Pixels,
+    /// How bright the light along the edge is, from 0 to 1.
+    pub light: f32,
 }
 
 /// The possible values of the box-shadow property
@@ -867,7 +881,15 @@ impl Style {
         if let Some(blur) = self.backdrop_blur {
             let tint = self.backdrop_tint.unwrap_or_default();
             let saturation = self.backdrop_saturation.unwrap_or(1.);
-            window.paint_backdrop(bounds, corner_radii, smoothing, blur, saturation, tint);
+            window.paint_backdrop(
+                bounds,
+                corner_radii,
+                smoothing,
+                blur,
+                saturation,
+                tint,
+                self.backdrop_lens,
+            );
         }
 
         let background_color = self.background.as_ref().and_then(Fill::color);
@@ -976,6 +998,7 @@ impl Default for Style {
             backdrop_blur: None,
             backdrop_tint: None,
             backdrop_saturation: None,
+            backdrop_lens: None,
             filter: LayerFilter::default(),
             text: TextStyleRefinement::default(),
             mouse_cursor: None,

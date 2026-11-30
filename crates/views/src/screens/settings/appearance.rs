@@ -37,9 +37,11 @@ impl SettingsView {
     /// reads and moves, and how the window looks on the desktop.
     pub(super) fn appearance_groups(&self) -> Vec<Group> {
         let mut groups = vec![
-            Group::new("settings-theme")
-                .cards(Slot::Theme)
-                .rows([Slot::Adaptive, Slot::CommunityThemes]),
+            Group::new("settings-theme").cards(Slot::Theme).rows([
+                Slot::Adaptive,
+                Slot::Glass,
+                Slot::CommunityThemes,
+            ]),
             Group::new("settings-icons").cards(Slot::Icons),
             Group::new("settings-corners").cards(Slot::Corners),
             Group::new("settings-group-interface").rows([
@@ -475,6 +477,26 @@ impl SettingsView {
         outward("community-themes", t!("settings-theme-explore"), None, cx)
             .on_click(|_, _, cx| cx.open_url(COMMUNITY_THEMES))
             .into_any_element()
+    }
+
+    /// The switch that draws the frosted surfaces as thick glass.
+    pub(super) fn glass_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let look = self.look(cx);
+        let overrides = self.settings.read(cx).theme_overrides();
+
+        self.row(
+            t!("settings-glass"),
+            Switch::new("glass", look.glass)
+                .name(t!("settings-glass"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let glass = !look.glass;
+                    this.settings
+                        .update(cx, |settings, cx| settings.set_glass(glass, cx));
+                    Theme::set(Look { glass, ..look }, &overrides, cx);
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
     }
 
     pub(super) fn adaptive_row(&self, cx: &mut Context<Self>) -> AnyElement {

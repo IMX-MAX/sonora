@@ -252,6 +252,7 @@ fn main() {
                     transparency: 0.,
                     blur: false,
                     blur_window: false,
+                    glass: false,
                     tint: None,
                     tint_secondary: None,
                 },
