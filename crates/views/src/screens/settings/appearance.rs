@@ -4,14 +4,16 @@ use gpui::{
     AnyElement, App, Context, Div, Hsla, Pixels, SharedString, Window, div, px, relative, svg,
 };
 use i18n::t;
-use state::{PageWidth, SYSTEM_FONT};
+use router::NavEntry;
+use state::SYSTEM_FONT;
 use ui::{
     ActiveTheme as _, Button, Look, MAX_FONT, MAX_TRANSPARENCY, MIN_FONT, MenuItem, OptionCard,
-    Picker, Rounding, Scrubber, Switch, Theme, ThemeKind,
+    Pace, Picker, Rounding, RowSize, Scrubber, Stillness, Switch, Theme, ThemeKind,
 };
 
-use super::rows::{Announced as _, grid, outward};
+use super::rows::{Announced as _, chip, chips, grid, outward, segmented};
 use super::{Group, SettingsView, Slot, TYPEFACES};
+use crate::shared::nav::{entry_shown, set_entry_shown};
 use crate::shared::popups::matches_query;
 
 /// The website's gallery of themes people made, whose install buttons hand a theme to Sonora.
@@ -24,28 +26,41 @@ const TYPEFACE_LEAD: usize = 2;
 const TYPEFACE_GUESS: usize = 24;
 /// How many faces are loaded a frame.
 const TYPEFACE_BATCH: usize = 3;
-/// The share of a thumbnail's width the centred page takes, leaving a margin either side.
-const CENTRED_SHARE: f32 = 0.6;
+/// How tall the line between the text size and the typeface stands, as a share of a small
+/// control.
+const SEPARATOR: f32 = 0.7;
+const ENTRIES: &str = "entries";
+const ROW_SIZE: &str = "row-size";
 
 impl SettingsView {
-    pub(super) fn appearance_groups(&self, cx: &App) -> Vec<Group> {
-        vec![
-            Group::new("settings-theme", "icons/palette.svg")
+    /// The Appearance page: the theme, the icons and corners as cards, then how the interface
+    /// reads and moves, and how the window looks on the desktop.
+    pub(super) fn appearance_groups(&self) -> Vec<Group> {
+        let mut groups = vec![
+            Group::new("settings-theme")
                 .cards(Slot::Theme)
                 .rows([Slot::Adaptive, Slot::CommunityThemes]),
-            Group::new("settings-icons", "icons/layout-grid.svg").cards(Slot::Icons),
-            Group::new("settings-corners", "icons/maximize.svg").cards(Slot::Corners),
-            Group::new("settings-page-width", "icons/columns-3.svg").cards(Slot::PageWidth),
-            Group::new("settings-group-text", "icons/text-select.svg")
-                .rows([Slot::Typeface, Slot::Font]),
-            Group::new("settings-group-window", "icons/panel-left-open.svg").rows(
-                cfg!(not(target_os = "android"))
-                    .then_some(Slot::Opacity)
-                    .into_iter()
-                    .chain(ui::WindowBlur::supported(cx).then_some(Slot::WindowBlur))
-                    .chain([Slot::Blur]),
-            ),
-        ]
+            Group::new("settings-icons").cards(Slot::Icons),
+            Group::new("settings-corners").cards(Slot::Corners),
+            Group::new("settings-group-interface").rows([
+                Slot::Font,
+                Slot::RowSize,
+                Slot::Motion,
+                Slot::Pace,
+                Slot::Entries,
+            ]),
+        ];
+        // A phone has no window to tint, blur or put buttons on.
+        if cfg!(not(target_os = "android")) {
+            groups.push(
+                Group::new("settings-group-window").rows(
+                    [Slot::Opacity, Slot::Blur]
+                        .into_iter()
+                        .chain(Self::decoration_slots()),
+                ),
+            );
+        }
+        groups
     }
 
     /// The look the theme is drawn from now, with the tint the adaptive theme put on it.
@@ -74,7 +89,9 @@ impl SettingsView {
             .collect()
     }
 
-    pub(super) fn typeface_row(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The picker of the typeface, which searches the installed faces and draws each one it
+    /// lists in its own face.
+    fn typeface_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let chosen = self.settings.read(cx).font().to_owned();
         let bundled = chosen == SYSTEM_FONT;
         let current = match bundled {
@@ -215,62 +232,76 @@ impl SettingsView {
             cx,
         );
 
-        self.row(t!("settings-typeface"), keys.into_any_element())
+        keys.into_any_element()
     }
 
+    /// The blur as one row of chips: the window over the desktop, where the platform can blur
+    /// it, and the menus and floating controls over the app. The window's blur needs something
+    /// to show through, so its chip is off and held while the window is opaque, unless the
+    /// compositor can make the window see-through on its own.
     pub(super) fn blur_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let look = self.look(cx);
         let overrides = self.settings.read(cx).theme_overrides();
-
-        self.row(
-            t!("settings-blur"),
-            Switch::new("blur", look.blur)
-                .name(t!("settings-blur"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let blur = !look.blur;
-                    this.settings
-                        .update(cx, |settings, cx| settings.set_blur(blur, cx));
-                    Theme::set(Look { blur, ..look }, &overrides, cx);
-                    cx.notify();
-                }))
-                .into_any_element(),
-        )
-    }
-
-    /// Asks the platform to blur the desktop behind a see-through window. It needs something to
-    /// show through, so the switch is off and disabled while the window is opaque, unless the
-    /// compositor can make the window see-through on its own.
-    pub(super) fn blur_window_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let look = self.look(cx);
-        let overrides = self.settings.read(cx).theme_overrides();
         let opaque = !look.transparent && !ui::COMPOSITOR_OPACITY;
+        let window = ui::WindowBlur::supported(cx).then(|| {
+            let overrides = overrides.clone();
+            chip(
+                "blur-window",
+                "icons/monitor.svg",
+                t!("settings-blur-window-short"),
+                t!("settings-blur-window"),
+                look.blur_window && !opaque,
+                cx,
+            )
+            .disabled(opaque)
+            .tooltip(match ui::COMPOSITOR_OPACITY {
+                true => "settings-blur-window-compositor-detail",
+                false => "settings-blur-window-detail",
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let blur_window = !look.blur_window;
+                this.settings
+                    .update(cx, |settings, cx| settings.set_blur_window(blur_window, cx));
+                Theme::set(
+                    Look {
+                        blur_window,
+                        ..look
+                    },
+                    &overrides,
+                    cx,
+                );
+                cx.notify();
+            }))
+        });
+        let interface = chip(
+            "blur",
+            "icons/blend.svg",
+            t!("settings-blur-ui-short"),
+            t!("settings-blur"),
+            look.blur,
+            cx,
+        )
+        .tooltip("settings-blur-detail")
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let blur = !look.blur;
+            this.settings
+                .update(cx, |settings, cx| settings.set_blur(blur, cx));
+            Theme::set(Look { blur, ..look }, &overrides, cx);
+            cx.notify();
+        }));
 
         self.row(
-            t!("settings-blur-window"),
-            Switch::new("blur-window", look.blur_window && !opaque)
-                .name(t!("settings-blur-window"))
-                .disabled(opaque)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let blur_window = !look.blur_window;
-                    this.settings
-                        .update(cx, |settings, cx| settings.set_blur_window(blur_window, cx));
-                    Theme::set(
-                        Look {
-                            blur_window,
-                            ..look
-                        },
-                        &overrides,
-                        cx,
-                    );
-                    cx.notify();
-                }))
-                .into_any_element(),
+            t!("settings-blur-title"),
+            chips(window.into_iter().chain([interface])).into_any_element(),
         )
     }
 
+    /// The text in one row: the size's stepper, then the typeface's picker.
     pub(super) fn font_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = *cx.theme();
         let look = self.look(cx);
         let overrides = self.settings.read(cx).theme_overrides();
+        let typeface = self.typeface_picker(cx);
 
         let step = move |id: &'static str, label: &'static str, name: &'static str, delta: f32| {
             let overrides = overrides.clone();
@@ -297,18 +328,29 @@ impl SettingsView {
                 }))
         };
 
-        let actions = div()
+        let size = div()
+            .id("settings-font-size")
+            .role(Role::Group)
+            .aria_label(t!("settings-font"))
             .flex()
             .items_center()
             .gap_2()
             .child(step("font-smaller", "−", "settings-font-smaller", -1.))
-            .child(ui::spoken(
+            .child(ui::spoken_steady(
                 "settings-font-value",
-                t!("unit-px", value = look.font.round() as i64),
+                font_px(look.font),
+                [font_px(MIN_FONT), font_px(MAX_FONT)],
             ))
             .child(step("font-larger", "+", "settings-font-larger", 1.));
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(size)
+            .child(ui::Separator::vertical().h(theme.metrics.control_small * SEPARATOR))
+            .child(typeface);
 
-        self.row(t!("settings-font"), actions.into_any_element())
+        self.row(t!("settings-typeface"), actions.into_any_element())
     }
 
     /// One card per icon pack, its thumbnail drawn with five of the pack's own glyphs.
@@ -363,42 +405,6 @@ impl SettingsView {
                                     settings.set_rounding(rounding.id(), cx);
                                 });
                                 Theme::set(Look { rounding, ..look }, &overrides, cx);
-                                cx.notify();
-                            }))
-                    }),
-            )
-            .into_any_element()
-    }
-
-    /// Two option cards, Centered and Wide. Each thumbnail is a window's content area with a page
-    /// drawn in it at the width that layout gives. The choice is saved on `AppSettings`, and
-    /// `Chrome::page` reads it when the pages draw.
-    pub(super) fn page_width_cards(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let chosen = self.settings.read(cx).page_width();
-        let rounding = self.look(cx).rounding;
-        let height = cx.theme().metrics.list_row * 1.6;
-        let count = PageWidth::ALL.len();
-
-        grid(count as u16, window, cx)
-            .children(
-                PageWidth::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(place, width)| {
-                        OptionCard::new(SharedString::from(format!("page-width-{}", width.id())))
-                            .choice(
-                                i18n::lookup(width.key(), None),
-                                width == chosen,
-                                place,
-                                count,
-                            )
-                            .thumb_height(height)
-                            .thumb(page_sketch(width, rounding, cx))
-                            .label(i18n::lookup(width.key(), None))
-                            .selected(width == chosen)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings
-                                    .update(cx, |settings, cx| settings.set_page_width(width, cx));
                                 cx.notify();
                             }))
                     }),
@@ -509,6 +515,190 @@ impl SettingsView {
                 .into_any_element(),
         )
     }
+
+    /// The rows about the window's own frame, which differ by platform.
+    fn decoration_slots() -> Vec<Slot> {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let slots = vec![Slot::ServerSideDecorations, Slot::Side];
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
+        let slots = vec![Slot::Decorations, Slot::Side];
+        #[cfg(target_os = "macos")]
+        let slots = vec![Slot::Decorations];
+        slots
+    }
+
+    /// How tall table rows stand, one of three heights.
+    pub(super) fn row_size_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let look = self.look(cx);
+        let overrides = self.settings.read(cx).theme_overrides();
+
+        let choices = segmented(
+            ROW_SIZE,
+            RowSize::ALL.map(|rows| (rows, rows.label())),
+            look.rows,
+            cx.listener(move |this, rows: &RowSize, _, cx| {
+                let rows = *rows;
+                this.settings
+                    .update(cx, |settings, cx| settings.set_row_size(rows, cx));
+                Theme::set(Look { rows, ..look }, &overrides, cx);
+                cx.notify();
+            }),
+        );
+
+        self.row(
+            t!("settings-row-size"),
+            choices.name(t!("settings-row-size")).into_any_element(),
+        )
+    }
+
+    pub(super) fn entries_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let picker = Picker::new(ENTRIES, &self.popovers, t!("settings-entries-pick"))
+            .width(Picker::REGULAR)
+            .sticky()
+            .items(NavEntry::ALL.map(|entry| {
+                let shown = entry_shown(entry, self.settings.read(cx));
+
+                MenuItem::new(entry.id(), i18n::lookup(entry.key(), None))
+                    .selected(shown)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.update(cx, |settings, cx| {
+                            set_entry_shown(entry, !shown, settings, cx)
+                        });
+                        cx.notify();
+                    }))
+            }));
+
+        self.row(
+            t!("settings-entries"),
+            picker.name(t!("settings-entries")).into_any_element(),
+        )
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(super) fn server_side_decorations_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let enabled = self.settings.read(cx).server_side_decorations();
+
+        self.row(
+            t!("settings-server-side-decorations"),
+            Switch::new("server-side-decorations", enabled)
+                .name(t!("settings-server-side-decorations"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let decorations = this.settings.update(cx, |settings, cx| {
+                        settings.set_server_side_decorations(!enabled, cx);
+                        settings.window_decorations()
+                    });
+                    window.request_decorations(decorations);
+                }))
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    pub(super) fn decorations_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.settings.read(cx).window_controls();
+
+        self.row(
+            t!("settings-window-controls"),
+            Switch::new("window-controls", on)
+                .name(t!("settings-window-controls"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings
+                        .update(cx, |settings, cx| settings.set_window_controls(!on, cx));
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// Whether Sonora draws the window's controls itself, which the side only shapes while it
+    /// does. On Linux and FreeBSD it reads the decorations the window got, as the title bar does,
+    /// since a compositor may answer a request for server-side ones with the client's own.
+    #[cfg(not(target_os = "macos"))]
+    fn own_controls(&self, window: &Window, cx: &App) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let shown = {
+            let _ = cx;
+            matches!(
+                window.window_decorations(),
+                gpui::Decorations::Client { .. }
+            )
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        let shown = {
+            let _ = window;
+            self.settings.read(cx).window_controls()
+        };
+        shown
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn side_row(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let left = self.settings.read(cx).controls_on_left();
+        let shown = self.own_controls(window, cx);
+
+        let sides = segmented(
+            "controls-side",
+            [(true, t!("common-left")), (false, t!("common-right"))],
+            left,
+            cx.listener(move |this, left: &bool, _, cx| {
+                if !shown {
+                    return;
+                }
+                let left = *left;
+                this.settings
+                    .update(cx, |settings, cx| settings.set_controls_on_left(left, cx));
+            }),
+        )
+        .when(!shown, |bar| bar.opacity(0.4));
+
+        super::Row::new(
+            t!("settings-controls-side"),
+            sides.name(t!("settings-controls-side")).into_any_element(),
+        )
+        .disabled(!shown)
+        .into_any_element()
+    }
+
+    pub(super) fn motion_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.settings.read(cx).stillness();
+
+        let choices = segmented(
+            "motion",
+            Stillness::ALL.map(|choice| (choice, choice.label())),
+            current,
+            cx.listener(|this, choice: &Stillness, _, cx| {
+                let choice = *choice;
+                this.settings
+                    .update(cx, |settings, cx| settings.set_stillness(choice, cx));
+                cx.notify();
+            }),
+        );
+
+        self.row(
+            t!("settings-motion"),
+            choices.name(t!("settings-motion")).into_any_element(),
+        )
+    }
+
+    pub(super) fn pace_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.settings.read(cx).pace();
+
+        let choices = segmented(
+            "pace",
+            Pace::ALL.map(|choice| (choice, choice.label())),
+            current,
+            cx.listener(|this, choice: &Pace, _, cx| {
+                let choice = *choice;
+                this.settings
+                    .update(cx, |settings, cx| settings.set_pace(choice, cx));
+                cx.notify();
+            }),
+        );
+
+        self.row(
+            t!("settings-pace"),
+            choices.name(t!("settings-pace")).into_any_element(),
+        )
+    }
 }
 
 /// Five glyphs drawn from `pack`, the way its card shows it.
@@ -539,7 +729,7 @@ pub(super) fn usable_fonts(text_system: std::sync::Arc<gpui::TextSystem>) -> Vec
 
     names
         .into_iter()
-        .filter(|name| !name.starts_with('.'))
+        .filter(|name| !name.starts_with('.') && name != crate::root::HANGUL_FONT)
         .map(SharedString::from)
         .collect()
 }
@@ -549,7 +739,7 @@ const BUNDLED_FACE: &str = "SF Pro Display";
 
 /// The top left corner of a surface drawn at `rounding`'s radius, the rest of it cut off by
 /// the thumbnail.
-pub(super) fn corner(rounding: Rounding, cx: &App) -> Div {
+fn corner(rounding: Rounding, cx: &App) -> Div {
     let theme = cx.theme();
 
     div().size_full().relative().child(
@@ -566,29 +756,6 @@ pub(super) fn corner(rounding: Rounding, cx: &App) -> Div {
     )
 }
 
-/// A thumbnail of a wide window's content area with a page drawn across it. The centred page
-/// takes `CENTRED_SHARE` of the width and stands in the middle, the wide page takes all of it.
-fn page_sketch(width: PageWidth, rounding: Rounding, cx: &App) -> Div {
-    let theme = cx.theme();
-    let (share, left) = match width {
-        PageWidth::Centered => (CENTRED_SHARE, (1. - CENTRED_SHARE) / 2.),
-        PageWidth::Wide => (1., 0.),
-    };
-
-    div().size_full().relative().child(
-        div()
-            .absolute()
-            .top(relative(0.2))
-            .bottom(relative(0.2))
-            .left(relative(left))
-            .w(relative(share))
-            .rounded(rounding.radius())
-            .border_2()
-            .border_color(theme.muted_foreground)
-            .bg(theme.secondary),
-    )
-}
-
 /// `content` in the middle of a thumbnail.
 fn centred(content: impl IntoElement) -> Div {
     div()
@@ -597,4 +764,9 @@ fn centred(content: impl IntoElement) -> Div {
         .items_center()
         .justify_center()
         .child(content)
+}
+
+/// A font size as the pixels its stepper shows.
+fn font_px(font: f32) -> SharedString {
+    t!("unit-px", value = font.round() as i64)
 }

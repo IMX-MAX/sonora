@@ -11,8 +11,8 @@ use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
     App, Context, DispatchPhase, FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Rems, Render, ScrollWheelEvent, SharedString, Size, WeakEntity,
-    Window, anchored, canvas, deferred, div, point, px, rems, size,
+    MouseUpEvent, Pixels, Point, Rems, Render, ScrollEvent, SharedString, Size, WeakEntity, Window,
+    anchored, canvas, deferred, div, point, px, rems, size,
 };
 use input::{COVER_VIEWER_CONTEXT, ToggleFullscreen, ZoomIn, ZoomOut, ZoomReset};
 use ui::{
@@ -278,7 +278,7 @@ impl CoverViewer {
     }
 
     /// Drops the viewer at once, without flying the cover back, for a page whose item changed
-    /// under it. Focus goes back where it was when a `window` is at hand.
+    /// under it. Focus goes back where it was after this frame when a `window` is at hand.
     pub(crate) fn force_close(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         if self.open.is_none() {
             return;
@@ -286,7 +286,7 @@ impl CoverViewer {
         self.open = None;
         self.grab = false;
         if let (Some(window), Some(focus)) = (window, self.restore.take()) {
-            window.focus(&focus, cx);
+            ui::focus_after_frame(&focus, window, cx);
         }
         self.restore = None;
         cx.notify();
@@ -344,7 +344,7 @@ impl CoverViewer {
     }
 
     /// Turns wheel travel over the stage into zoom steps about the pointer.
-    fn wheel(&mut self, event: &ScrollWheelEvent, window: &Window, cx: &mut Context<Self>) {
+    fn wheel(&mut self, event: &ScrollEvent, window: &Window, cx: &mut Context<Self>) {
         let Some(open) = self.open.as_mut().filter(|open| !open.closing) else {
             return;
         };
@@ -409,7 +409,7 @@ impl CoverViewer {
                     }
                 });
                 let wheeled = viewer;
-                window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         cx.stop_propagation();
                         wheeled
@@ -428,7 +428,7 @@ impl Render for CoverViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.grab {
             self.restore = window.focused(cx);
-            window.focus(&self.focus, cx);
+            ui::focus_after_frame(&self.focus, window, cx);
             self.grab = false;
         }
         let Some(closing) = self.open.as_ref().map(|open| open.closing) else {

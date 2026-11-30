@@ -31,7 +31,6 @@ use crate::chrome::{Chrome, Searchable, Toolbar, Tooled};
 use crate::shared::album_grid::CardGrid;
 use crate::shared::blend::Joined;
 use crate::shared::cards;
-use crate::shared::confirm::Confirm;
 use crate::shared::cover_viewer::CoverViewer;
 use crate::shared::hero::{
     ACTION_GAP, HeroMetaStrip, HeroPlayButton, PageHero, copyright_notices, release_date_label,
@@ -292,10 +291,14 @@ impl DetailView {
 
         cx.subscribe(&table, |this, _, event, cx| match event {
             TableEvent::DoubleClicked(display) => {
-                page::play(&this.table, &this.playback, *display, cx)
+                if !this.detail.read(cx).previewing_playlist() {
+                    page::play(&this.table, &this.playback, *display, cx);
+                }
             }
             TableEvent::Activated(display) => {
-                page::play_or_toggle(&this.table, &this.playback, *display, cx)
+                if !this.detail.read(cx).previewing_playlist() {
+                    page::play_or_toggle(&this.table, &this.playback, *display, cx);
+                }
             }
             TableEvent::Removed => drop_picked(&this.table, cx),
             TableEvent::Moved { from, to } => this.move_track(*from, *to, cx),
@@ -460,7 +463,7 @@ impl DetailView {
             .map(|header| header.artist_refs.clone())
             .unwrap_or_default();
         let owner = header.and_then(|header| header.owner.clone());
-        let release_date = header.and_then(|header| header.release_date.as_deref());
+        let release_date = header.and_then(|header| header.release_date);
         let owner_name = header.and_then(|header| header.owner_name.clone());
         let track_count = header.map(|header| header.track_count).unwrap_or(0);
         let listed = self.detail.read(cx).tracks();
@@ -504,9 +507,13 @@ impl DetailView {
             strip = strip.text(runtime(duration));
         }
 
-        let play = HeroPlayButton::listed("play-detail", &self.table, self.playback.clone());
-        let shuffle =
+        let mut play = HeroPlayButton::listed("play-detail", &self.table, self.playback.clone());
+        let mut shuffle =
             HeroPlayButton::shuffle_listed("shuffle-detail", &self.table, self.playback.clone());
+        if self.detail.read(cx).previewing_playlist() {
+            play = play.load_origin(None);
+            shuffle = shuffle.load_origin(None);
+        }
         let menu = self.menu(cx);
         // Buttons whose action the overflow menu also offers fold into it from the right when
         // the row runs out of room, Download first and Shuffle last. Play and More always show.
@@ -550,7 +557,12 @@ impl DetailView {
             .children(overflow);
 
         let cover = header.and_then(|header| header.cover.clone());
-        let pin = self.detail.read(cx).id().map(|id| {
+        let detail = self.detail.read(cx);
+        let pin = match kind {
+            Collection::Album => detail.album().map(|album| album.id.as_str()),
+            Collection::Playlist => detail.id(),
+        }
+        .map(|id| {
             let kind = match kind {
                 Collection::Album => PinKind::Album,
                 Collection::Playlist => PinKind::Playlist,
@@ -573,6 +585,7 @@ impl DetailView {
             .pending(header.is_none() && self.detail.read(cx).is_loading())
             .pin(pin)
             .cover(cover)
+            .cover_preview(header.and_then(|header| header.cover_preview.clone()))
             .cover_away(self.cover_viewer.read(cx).is_open())
             .when_some(view_cover, |hero, on_cover| hero.on_cover_click(on_cover))
             .eyebrow(eyebrow)
@@ -604,11 +617,12 @@ impl DetailView {
         let id = detail.id()?.to_owned();
 
         let (target, saved, busy) = match detail.header()?.kind {
-            Collection::Album => (
-                Saveable::Album(detail.album()?.clone()),
-                library.read(cx).saved_album(&id),
-                library.read(cx).pending_album(&id),
-            ),
+            Collection::Album => {
+                let album = detail.album()?.clone();
+                let saved = library.read(cx).saved_album(&album.id);
+                let busy = library.read(cx).pending_album(&album.id);
+                (Saveable::Album(album), saved, busy)
+            }
             Collection::Playlist => {
                 let known = library.read(cx).playlist(&id).cloned();
                 let playlist = known.clone().or_else(|| detail.playlist().cloned())?;
@@ -636,21 +650,23 @@ impl DetailView {
                 true => heart.tint(theme.primary),
                 false => heart,
             }
-            .on_click(move |_, _, cx| match &target {
-                Saveable::Album(album) if saved && !Confirm::unstarring(&album.id, cx) => {
-                    Confirm::albums(vec![album.clone()], cx)
-                }
-                Saveable::Album(album) => {
-                    library.update(cx, |library, cx| library.heart_album(album.clone(), cx));
-                }
-                Saveable::Playlist(playlist) if saved => {
-                    Confirm::playlists(vec![playlist.id.clone()], cx)
-                }
-                Saveable::Playlist(playlist) => {
-                    library.update(cx, |library, cx| {
+            .on_click(move |_, _, cx| {
+                library.update(cx, |library, cx| match &target {
+                    // Over a catalog the heart only unstars, so it is the way back and needs no
+                    // toast.
+                    Saveable::Album(album)
+                        if saved && !library.shape(Shelf::of(&album.id)).is_catalog() =>
+                    {
+                        library.toggle_album(album.clone(), cx)
+                    }
+                    Saveable::Album(album) => library.heart_album(album.clone(), cx),
+                    Saveable::Playlist(playlist) if saved => {
+                        library.remove_playlist_from_library(playlist.id.clone(), cx)
+                    }
+                    Saveable::Playlist(playlist) => {
                         library.add_playlist_to_library(playlist.clone(), cx)
-                    });
-                }
+                    }
+                });
             }),
         )
     }
@@ -724,7 +740,7 @@ impl DetailView {
         notify: &Rc<dyn Fn(&mut App)>,
         cx: &mut App,
     ) -> Vec<AnyElement> {
-        let grid = CardGrid::layout(self.width - cx.theme().metrics.inset * 2.);
+        let grid = CardGrid::layout(self.width - cx.theme().metrics.inset * 2., window);
         let card = grid.card;
         let columns = grid.columns.max(1);
         let detail = self.detail.read(cx);
@@ -916,10 +932,9 @@ impl Render for DetailView {
             self.table.set_width(width, cx);
         }
 
-        let scroll = self.scrollbar.read(cx).scroll().clone();
         let viewport = match framed {
-            true => page::past_border(page::viewport(&scroll, inset, window, cx)),
-            false => page::viewport(&scroll, inset, window, cx),
+            true => page::past_border(page::viewport(&self.scrollbar, inset, window, cx)),
+            false => page::viewport(&self.scrollbar, inset, window, cx),
         };
         self.table
             .update(cx, |table, _| table.set_viewport(viewport));
@@ -952,7 +967,8 @@ impl Render for DetailView {
             .child(
                 Scroller::new("detail-page", &self.scrollbar)
                     .hold()
-                    .bottom_inset(crate::chrome::Chrome::bottom(cx))
+                    .bottom_inset(crate::chrome::Chrome::track_bottom(cx))
+                    .top_inset(page::below_head(window, cx))
                     .px(crate::chrome::Chrome::margin(window, cx))
                     .pt(inset)
                     .pb(inset)

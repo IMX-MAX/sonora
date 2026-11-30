@@ -78,8 +78,8 @@ pub use playback::{
 };
 pub use profile::Profile;
 pub use queue::{
-    Queue, QueueKind, QueuePlacement, QueuePosition, QueueSections, QueueSlot, QueueView, Resume,
-    Stub,
+    Queue, QueueKind, QueuePlacement, QueuePosition, QueueSections, QueueSlot, QueueView,
+    RemoteQueuePick, Resume, Stub,
 };
 pub use remote::{Remote, attach as attach_remote, haptic_tap, keep_screen_on};
 pub use requirements::{Requirement, Requirements};
@@ -89,13 +89,13 @@ pub use search::{AlbumHit, ArtistHit, Hit, Kind, PlaylistHit, Search};
 pub use session::{Failure, ProviderInfo, Session, SessionEvent, SessionState};
 pub use settings::{
     AppSettings, ConnectName, DiscordName, FilterValue, FullscreenControlsAutohide, LYRICS_SOURCES,
-    PageWidth, PlayerBarLayout, Reloaded, RomanizationScripts, SYSTEM_FONT, SideTab, ThemeFamily,
-    ThemeOffer, ThemeVariant, VisualizerScreens, equalizer_profile_label, remember_window,
-    window_placement,
+    PageWidth, PlayerBarIsland, PlayerBarLayout, Reloaded, RomanizationScripts, SYSTEM_FONT,
+    SideTab, ThemeFamily, ThemeOffer, ThemeVariant, VisualizerScreens, equalizer_profile_label,
+    remember_window, window_placement,
 };
 pub use signal::{Change, Equalizing, FLOAT_BITS, Following, Signal, SignalPath};
 pub use soloist::{Soloist, SoloistProblem, SoloistState, SoloistStep, SoloistSwitched};
-pub use song::SongDetail;
+pub use song::{SongDetail, SongPageChanged};
 pub use sponsorblock::SponsorBlock;
 pub use tags::{TagState, Tags};
 pub use toast::{Outcome, Target, Toast, ToastAction, Toasts};
@@ -285,12 +285,6 @@ pub fn init(
         settings.report_broken(cx);
         settings
     });
-    // Spotify sets up its own file cache when its session opens, which can be before Playback
-    // exists, so it hears the setting first.
-    music::vault::Vault::set_keeping(
-        settings.read(cx).keep_tracks(),
-        vault::bytes(settings.read(cx).cache_gb()),
-    );
     let session =
         cx.new(|cx| Session::new(providers, local_provider, settings.clone(), io.clone(), cx));
     let network = cx.new(|cx| Network::new(session.clone(), settings.clone(), io.clone(), cx));
@@ -339,6 +333,7 @@ pub fn init(
         Downloads::new(
             session.clone(),
             playback.clone(),
+            &library,
             &network,
             database.clone(),
             io.clone(),
@@ -363,6 +358,8 @@ pub fn init(
             playback.clone(),
             session.clone(),
             settings.clone(),
+            &network,
+            database.clone(),
             io.clone(),
             cx,
         )
@@ -417,14 +414,20 @@ pub fn init(
             cx,
         )
     });
-    // Soloist lists itself on the account's devices, so this app comes off that list before the
-    // engine changes hands and goes back on once librespot plays again.
+    // Soloist lists itself as the local device. Sonora keeps following the other devices.
     cx.subscribe(&soloist, {
         let playback = playback.clone();
         let devices = devices.clone();
         move |_, _: &SoloistSwitched, cx| {
+            let handoff = devices.read(cx).local_device_playback();
             devices.update(cx, |devices, cx| devices.apply(cx));
-            playback.update(cx, |playback, cx| playback.switch_engine(cx));
+            let handoff = handoff.filter(|_| !devices.read(cx).controls_local_device());
+            playback.update(cx, |playback, cx| {
+                playback.switch_engine(handoff.is_some(), cx)
+            });
+            if let Some(start) = handoff {
+                devices.update(cx, |devices, cx| devices.start(start, cx));
+            }
         }
     })
     .detach();

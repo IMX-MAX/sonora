@@ -43,6 +43,7 @@ unit-percent = { $value }%
 unit-db = { $value } dB
 unit-hz = { $value } Hz
 unit-khz = { $value } kHz
+unit-bpm = { $value } BPM
 unit-kbps = { $value } kbps
 unit-gb = { $value } GB
 unit-mb = { $value } MB
@@ -60,6 +61,7 @@ nav-library = Your Library
 sidebar-library = Library
 nav-settings = Settings
 account-manage = Manage accounts
+account-label-numbered = { $label } ({ $number })
 nav-songs = Songs
 nav-albums = Albums
 nav-playlists = Playlists
@@ -94,12 +96,16 @@ library-local-unconfigured = Configure your local library
 
 # app menu
 app-refresh = Refresh
+app-dev-badge = dev
+app-dev-build = Development build
+app-dev-build-branch = Development build of { $branch }
 downloads-active = Downloading
 downloads-left = { $count ->
     [one] { $count } song left
    *[other] { $count } songs left
 }
 downloads-eta = About { $minutes } min left
+downloads-paused = Paused by the service, resuming in { $seconds } s
 downloads-cancel = Cancel download
 downloads-cancel-all = Cancel all downloads
 app-sign-out = Sign Out
@@ -152,6 +158,7 @@ filter-album = Filter album tracks
 filter-reset = Reset filters
 filter-duration = Duration
 filter-year = Year
+filter-tracks = Tracks
 filter-hide-explicit = Hide explicit
 filter-favorites = Favorites only
 filter-downloaded = Downloaded
@@ -216,6 +223,7 @@ date-minutes-ago = { $count } minutes ago
 date-today = Today at { $time }
 date-yesterday = Yesterday at { $time }
 date-time = { $date }, { $time }
+date-month-year = { $month } { $year }
 date-full = { $month } { $day }, { $year }
 month-1 = Jan
 month-2 = Feb

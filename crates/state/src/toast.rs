@@ -31,8 +31,10 @@ pub enum Target {
     Playlist(SharedString),
     /// The Playback tab of settings, where the Widevine module and Soloist are managed.
     PlaybackSettings,
-    /// The Providers tab of settings, where a provider is signed in again.
+    /// The streaming services page of settings, where a provider is signed in again.
     ProviderSettings,
+    /// The music folders page of settings, where local folders are added and rescanned.
+    MusicFolders,
 }
 
 /// A button on a toast. Pressing it runs the handler, opens the target or the link if there is

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::{Context as _, Result};
 use tokio::sync::mpsc::UnboundedSender;
 use tray_icon::menu::{
@@ -11,8 +13,8 @@ use super::{Art, Event, Shown};
 const TOOLTIP: &str = "Sonora";
 #[cfg(target_os = "macos")]
 const TEMPLATES: [&[u8]; 2] = [
-    include_bytes!("../../../../assets/tray/template-18.png"),
-    include_bytes!("../../../../assets/tray/template-36.png"),
+    artwork!("tray/template-18.png"),
+    artwork!("tray/template-36.png"),
 ];
 const MENU_ON_CLICK: bool = cfg!(target_os = "macos");
 #[cfg(target_os = "macos")]
@@ -74,11 +76,11 @@ impl Icon {
         }
 
         let menus = sender.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             if let Some(event) = translate(&event.id) {
                 menus.send(event).ok();
             }
-        }));
+        })));
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
             let TrayIconEvent::Click {
                 button,

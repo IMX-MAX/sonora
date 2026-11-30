@@ -298,6 +298,12 @@ pub struct Style {
     /// Blur whatever is painted behind this element
     pub backdrop_blur: Option<Pixels>,
 
+    /// Mix the blurred backdrop towards a colour
+    pub backdrop_tint: Option<BackdropTint>,
+
+    /// Saturate the blurred backdrop by this factor before the tint
+    pub backdrop_saturation: Option<f32>,
+
     /// Draw this element and its subtree offscreen, and put the result through these effects
     pub filter: LayerFilter,
 
@@ -315,6 +321,11 @@ pub struct Style {
     /// `Some(false)` takes the subtree off the grid, `Some(true)` puts it back inside such a
     /// subtree, and `None` follows the parent.
     pub pixel_snap: Option<bool>,
+
+    /// Whether this element and its subtree lay their horizontal edges out on the device pixel
+    /// grid, where that differs from `pixel_snap`. `None` follows `pixel_snap`, and painting
+    /// follows `pixel_snap` alone.
+    pub pixel_snap_x: Option<bool>,
 
     /// The grid columns of this element
     /// Roughly equivalent to the Tailwind `grid-cols-<number>`
@@ -357,6 +368,18 @@ pub enum Visibility {
     Visible,
     /// The element should not be drawn, but should still take up space in the layout.
     Hidden,
+}
+
+/// The colour a backdrop blur is mixed towards, alpha included, and how far. Unlike a
+/// background laid over the blur, the mix can make the backdrop clearer as well as denser: a
+/// tint with a see-through window's own alpha hides what is painted behind the element while
+/// letting the desktop through just as much as the window does, whatever passes under it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BackdropTint {
+    /// The colour the backdrop is mixed towards, with the alpha it is mixed towards.
+    pub color: Hsla,
+    /// How far the backdrop is mixed, from 0 for the plain blur to 1 for the colour alone.
+    pub amount: f32,
 }
 
 /// The possible values of the box-shadow property
@@ -842,7 +865,9 @@ impl Style {
         window.paint_drop_shadows(bounds, corner_radii, smoothing, &self.box_shadow);
 
         if let Some(blur) = self.backdrop_blur {
-            window.paint_backdrop(bounds, corner_radii, smoothing, blur);
+            let tint = self.backdrop_tint.unwrap_or_default();
+            let saturation = self.backdrop_saturation.unwrap_or(1.);
+            window.paint_backdrop(bounds, corner_radii, smoothing, blur, saturation, tint);
         }
 
         let background_color = self.background.as_ref().and_then(Fill::color);
@@ -949,11 +974,14 @@ impl Default for Style {
             corner_smoothing: 0.,
             box_shadow: Default::default(),
             backdrop_blur: None,
+            backdrop_tint: None,
+            backdrop_saturation: None,
             filter: LayerFilter::default(),
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,
             pixel_snap: None,
+            pixel_snap_x: None,
             grid_rows: None,
             grid_cols: None,
             grid_location: None,
@@ -1479,8 +1507,6 @@ mod tests {
 
     use super::*;
 
-    use util_macros::perf;
-
     #[test]
     fn layer_filter_scale_participates_in_none_detection() {
         let mut filter = LayerFilter::default();
@@ -1512,7 +1538,7 @@ mod tests {
         let _ = StyleRefinement::default().layer_scale(f32::NAN);
     }
 
-    #[perf]
+    #[test]
     fn test_basic_highlight_style_combination() {
         let style_a = HighlightStyle::default();
         let style_b = HighlightStyle::default();
@@ -1523,7 +1549,7 @@ mod tests {
             "Combining empty styles should not produce a non-empty style."
         );
 
-        let mut style_b = HighlightStyle {
+        let style_b = HighlightStyle {
             color: Some(red()),
             strikethrough: Some(StrikethroughStyle {
                 thickness: px(2.),
@@ -1553,7 +1579,7 @@ mod tests {
             "Blending a style with an empty style should not change the style."
         );
 
-        let mut style_c = expected_style;
+        let style_c = expected_style;
 
         let style_d = HighlightStyle {
             color: Some(blue().alpha(0.7)),
@@ -1597,7 +1623,7 @@ mod tests {
         );
     }
 
-    #[perf]
+    #[test]
     fn test_combine_highlights() {
         assert_eq!(
             combine_highlights(
@@ -1686,7 +1712,7 @@ mod tests {
         );
     }
 
-    #[perf]
+    #[test]
     fn test_text_style_refinement() {
         let mut style = Style::default();
         style.refine(&StyleRefinement::default().text_size(px(20.0)));

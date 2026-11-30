@@ -4,6 +4,8 @@ mod actions;
 mod app;
 #[cfg(windows)]
 mod app_icon;
+#[macro_use]
+#[macro_use]
 mod assets;
 mod console;
 mod dock;

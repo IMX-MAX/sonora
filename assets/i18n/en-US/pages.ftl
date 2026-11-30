@@ -1,11 +1,14 @@
 members-title = Members
 members-empty = Start or join a Session to see who is listening with you
+members-picked = Queued the song playing now
 
 # login
 login-restoring = Checking your saved session…
 login-authorizing = Waiting for authorization in your browser…
+login-browser-confirmed = Sign-in complete. You can return to Sonora.
 login-signed-in = Signed in as { $name }
 login-failed-title = Sign-in failed
+login-window-title = Sign in to { $provider }
 login-problem-region = Spotify will not open a session from the country you are in. Sign in from your home country, or change the country on your Spotify account.
 login-problem-credentials = Your saved session for this service is no longer valid. Sign in again to continue.
 login-problem-password = The server did not accept that username and password. Check them and try again.
@@ -53,12 +56,18 @@ login-account-title = Choose an account
 login-account-detail = This session is signed in to more than one Google account. Pick the one Sonora should use.
 login-profile-title = Choose a profile
 login-profile-detail = This account has more than one profile. Pick the one Sonora should use.
+login-server-pick-title = Choose a server
+login-server-pick-detail = This Plex account can use more than one server. Pick the one Sonora should play from.
+login-library-title = Choose a music library
+login-library-detail = This server has more than one music library. Pick the one Sonora should show.
 login-choose-title = Sign in to { $provider }
 login-choose-detail = Choose how to sign in to { $provider }.
 login-providers = Music services
 login-welcome-title = Welcome to Sonora
 login-welcome-detail = You can add more services later in Settings.
 login-or = or
+login-offline-title = Offline
+login-offline-use = Continue offline
 
 # album and playlist pages
 
@@ -73,7 +82,6 @@ artist-followers = { $count ->
    *[other] { $value } followers
 }
 artist-popular = Popular
-artist-popular-eyebrow = Explore this artist
 artist-popular-empty = Nothing to play from this artist yet
 artist-favorite-songs = Your favorite songs
 artist-favorite-songs-count = { $count ->
@@ -105,6 +113,7 @@ user-playlists-empty = No public playlists yet
 home-quick-picks = Quick picks
 home-quick-picks-empty = Like a few songs and they will show up here
 home-recently-added = Recently added
+home-newest-releases = Newest releases
 home-recently-played = Recently played
 home-most-played = Most played
 home-favorite-albums = Favorite albums
@@ -118,7 +127,7 @@ powerbar-song = Go to song
 
 # search page
 search-placeholder = What do you want to listen to?
-search-browse = Browse all
+search-browse = Browse
 search-submit = Search
 search-open-link = Open link in Sonora
 search-recent = Recent searches
@@ -141,6 +150,7 @@ song-eyebrow = Song
 song-view-album = View album
 song-about = About this song
 song-album = Album
+song-album-artist = Album artist
 song-released = Released
 song-streams = Streams
 song-position = Position
@@ -152,6 +162,9 @@ song-credits = Credits
 song-performed-by = Performed by
 song-details = Genres & details
 song-genres = Genres
+song-tempo = Tempo
+song-moods = Moods
+song-tags = Tags
 song-language = Language
 song-content = Content
 song-explicit = Explicit

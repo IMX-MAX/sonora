@@ -17,7 +17,9 @@ toast-track-moved = Moved to { $name }
 toast-track-removed-unnamed = Removed from the playlist
 toast-playlist-failed = That change could not be saved
 toast-playlist-busy = Another change is still running
+toast-playlist-load-before-removing = Load the full playlist before removing tracks
 toast-playlist-signed-out = Sign in to change playlists
+toast-guest-refused = Sign in to your { $name } account to do that
 toast-playlist-imported = Imported { $name }
 toast-playlist-imported-partly = Imported { $name }, leaving out { $count ->
         [one] one song
@@ -39,6 +41,7 @@ toast-queued-artist = Artist added to the queue
 toast-next-artist = Artist plays next
 toast-last-artist = Artist plays last
 toast-queue-failed = That could not be added to the queue
+toast-transfer-failed = Could not play on that device
 toast-queue-local-elsewhere = Local files cannot be queued on another device
 toast-queued-tracks = { $count ->
     [one] { $count } track added to the queue
@@ -80,6 +83,8 @@ toast-session-invalidated = Your { $name } session was invalidated
 toast-sign-in = Sign in
 toast-track-unplayable = { $name } could not be played
 toast-playback-stopped = Playback stopped after several tracks in a row could not be played
+toast-track-timed-out = { $name } timed out. Check your connection
+toast-playback-timed-out = Playback stopped after several tracks in a row could not be played. The last one timed out, so check your connection
 toast-widevine-failed = Playback failed
 toast-widevine-borrowed = Try updating Widevine
 toast-throttled = { $name } is limiting playback for now. Trying again in a moment
@@ -183,6 +188,7 @@ toast-downloads-cancelled = { $count ->
 toast-settings-broken = Fix line { $name } of settings.json to save changes
 toast-tray-unavailable = There is no system tray to put the icon in
 toast-link-copied = Link copied
+toast-lyrics-copied = Lyrics copied
 toast-link-sign-in = Sign in to { $name } to open this link
 toast-keybind-taken = { $name } no longer has that shortcut
 toast-link-unreadable = That link does not lead anywhere Sonora can open
@@ -200,6 +206,10 @@ toast-library-scanned = { $count ->
    *[other] Library scanned, { $count } songs found
 }
 toast-scan-failed = Your music folders could not be scanned
+toast-scan-issues = { $count ->
+    [one] One music file or folder could not be read
+   *[other] { $count } music files or folders could not be read
+}
 toast-folder-removed = Removed { $name }
 toast-folder-missing = { $name } is no longer on disk
 toast-history-removed = { $count ->
@@ -236,3 +246,5 @@ toast-song-save-failed = Could not save { $name }
 toast-song-save-unavailable = This song cannot be saved right now
 toast-log-copied = Log copied
 toast-log-empty = No log recorded yet
+toast-scrobble-key-refused = { $name } refused your API key
+toast-scrobble-key-refused-note = Since 1 December 2026, Last.fm only accepts Last.fm Pro accounts.

@@ -1039,7 +1039,8 @@ impl AndroidPlatform {
                     fling
                 };
                 if let Some(fling) = cancelled_fling {
-                    self.dispatch_input(PlatformInput::ScrollWheel(ScrollWheelEvent {
+                    self.dispatch_input(PlatformInput::Scroll(ScrollWheelEvent {
+                        source: gpui::ScrollSource::Touch,
                         position: fling.pos,
                         delta: ScrollDelta::Pixels(Point::default()),
                         modifiers: Modifiers::default(),
@@ -1119,7 +1120,8 @@ impl AndroidPlatform {
                         true => TouchPhase::Started,
                         false => TouchPhase::Moved,
                     };
-                    self.dispatch_input(PlatformInput::ScrollWheel(ScrollWheelEvent {
+                    self.dispatch_input(PlatformInput::Scroll(ScrollWheelEvent {
+                        source: gpui::ScrollSource::Touch,
                         position: pos,
                         delta: ScrollDelta::Pixels(delta),
                         modifiers: Modifiers::default(),
@@ -1187,7 +1189,8 @@ impl AndroidPlatform {
                 }
                 if was_scrolling {
                     if !started_fling {
-                        self.dispatch_input(PlatformInput::ScrollWheel(ScrollWheelEvent {
+                        self.dispatch_input(PlatformInput::Scroll(ScrollWheelEvent {
+                            source: gpui::ScrollSource::Touch,
                             position: pos,
                             delta: ScrollDelta::Pixels(Point::default()),
                             modifiers: Modifiers::default(),
@@ -1248,7 +1251,8 @@ impl AndroidPlatform {
                 };
                 if was_active {
                     if was_scrolling {
-                        self.dispatch_input(PlatformInput::ScrollWheel(ScrollWheelEvent {
+                        self.dispatch_input(PlatformInput::Scroll(ScrollWheelEvent {
+                            source: gpui::ScrollSource::Touch,
                             position: pos,
                             delta: ScrollDelta::Pixels(Point::default()),
                             modifiers: Modifiers::default(),
@@ -1296,7 +1300,8 @@ impl AndroidPlatform {
             }
         };
         if let Some((position, delta, touch_phase)) = event {
-            self.dispatch_input(PlatformInput::ScrollWheel(ScrollWheelEvent {
+            self.dispatch_input(PlatformInput::Scroll(ScrollWheelEvent {
+                source: gpui::ScrollSource::Touch,
                 position,
                 delta: ScrollDelta::Pixels(delta),
                 modifiers: Modifiers::default(),
@@ -1336,6 +1341,13 @@ impl AndroidPlatform {
 }
 
 impl Platform for AndroidPlatform {
+    fn platform_info(&self) -> gpui::PlatformInfo {
+        gpui::PlatformInfo {
+            os: gpui::OperatingSystem::Android,
+            target: gpui::PlatformTarget::Native,
+        }
+    }
+
     fn background_executor(&self) -> BackgroundExecutor {
         self.background_executor.clone()
     }
@@ -1756,6 +1768,8 @@ impl Platform for AndroidPlatform {
 
     fn hide_cursor_until_mouse_moves(&self) {}
 
+    fn show_cursor(&self) {}
+
     fn is_cursor_visible(&self) -> bool {
         false
     }
@@ -1829,6 +1843,7 @@ fn query_insets(app: &AndroidApp, scale: f32) -> WindowInsets {
             left: px(rect.left.max(0) as f32 / scale),
         },
         ime: Edges::default(),
+        corner_radii: Default::default(),
     }
 }
 
@@ -1869,6 +1884,7 @@ fn query_jni_insets(app: &AndroidApp, scale: f32) -> Option<WindowInsets> {
                 bottom: px(ime_bottom.max(0) as f32 / scale),
                 left: Pixels::ZERO,
             },
+            corner_radii: Default::default(),
         }))
     })
     .ok()

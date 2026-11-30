@@ -3,6 +3,7 @@ mod actions;
 #[cfg(target_os = "android")]
 mod app;
 #[cfg(target_os = "android")]
+#[macro_use]
 mod assets;
 #[cfg(target_os = "android")]
 mod dock;

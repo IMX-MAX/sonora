@@ -120,30 +120,30 @@ pub trait Styled: Sized {
     }
 
     /// Sets the text alignment to left
-    fn text_left(mut self) -> Self {
+    fn text_left(self) -> Self {
         self.text_align(TextAlign::Left)
     }
 
     /// Sets the text alignment to center
-    fn text_center(mut self) -> Self {
+    fn text_center(self) -> Self {
         self.text_align(TextAlign::Center)
     }
 
     /// Sets the text alignment to right
-    fn text_right(mut self) -> Self {
+    fn text_right(self) -> Self {
         self.text_align(TextAlign::Right)
     }
 
     /// Sets the truncate to prevent text from wrapping and truncate overflowing text with an ellipsis (…) if needed.
     /// [Docs](https://tailwindcss.com/docs/text-overflow#truncate)
-    fn truncate(mut self) -> Self {
+    fn truncate(self) -> Self {
         self.overflow_hidden().whitespace_nowrap().text_ellipsis()
     }
 
     /// Sets number of lines to show before truncating the text.
     /// [Docs](https://tailwindcss.com/docs/line-clamp)
     fn line_clamp(mut self, lines: usize) -> Self {
-        let mut text_style = self.text_style();
+        let text_style = self.text_style();
         text_style.line_clamp = Some(lines);
         self.overflow_hidden()
     }
@@ -606,6 +606,24 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Saturates the blurred backdrop by `factor` before any tint, so the colours under a thick
+    /// tint still come through: 1 leaves them as they are and 0 turns them grey. It takes
+    /// [`Self::backdrop_blur`] to show.
+    fn backdrop_saturate(mut self, factor: f32) -> Self {
+        self.style().backdrop_saturation = Some(factor.max(0.));
+        self
+    }
+
+    /// Mixes the blurred backdrop `amount` of the way towards `color`, alpha included. See
+    /// [`crate::BackdropTint`]. It takes [`Self::backdrop_blur`] to show.
+    fn backdrop_tint(mut self, color: impl Into<Hsla>, amount: f32) -> Self {
+        self.style().backdrop_tint = Some(crate::BackdropTint {
+            color: color.into(),
+            amount: amount.clamp(0., 1.),
+        });
+        self
+    }
+
     /// Sets the font weight of this element
     ///
     /// This value cascades to its child elements.
@@ -860,6 +878,21 @@ pub trait Styled: Sized {
     /// pixels therefore draws exactly as it would on the grid, and only what moves softens.
     fn pixel_snap(mut self, snap: bool) -> Self {
         self.style().pixel_snap = Some(snap);
+        self
+    }
+
+    /// Lays the horizontal edges of this element and its subtree out off the device pixel grid
+    /// with `false`, or back on it with `true`, whatever [`Styled::pixel_snap`] does for the
+    /// vertical ones and for painting. Only where edges land follows this: the lengths of its
+    /// children still round to whole pixels before layout wherever `pixel_snap` keeps the grid.
+    ///
+    /// Text that slides sideways inside an element that animates off the grid wants this
+    /// together with `pixel_snap(true)`: it then follows its parent by fractions of a pixel,
+    /// placed at a quarter pixel across, while it stays hinted on a whole-pixel baseline, as it
+    /// draws at rest. Off the grid both ways it would be drawn unhinted on a fractional baseline,
+    /// and would drop as the animation starts and jump back as it ends.
+    fn pixel_snap_x(mut self, snap: bool) -> Self {
+        self.style().pixel_snap_x = Some(snap);
         self
     }
 

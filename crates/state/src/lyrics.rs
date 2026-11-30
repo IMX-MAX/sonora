@@ -1,14 +1,15 @@
 use std::collections::VecDeque;
+use std::hash::{Hash as _, Hasher as _};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{Context, Entity, Task};
+use gpui::{App, Context, Entity, Task};
 use logic::lyrics::{awaits_better, gather, ordered};
-use music::lyrics::LOCAL;
+use lyrics::LOCAL;
 use music::{LyricsHit, LyricsProvider, LyricsQuery, Track, TrackKey};
 
 use crate::sheets::{Sheets, Unsaved};
-use crate::{AppSettings, Io, Playback, Queue, QueuePosition, Session, join};
+use crate::{AppSettings, Io, Playback, Queue, QueuePosition, Session, SessionEvent, join};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LyricsState {
@@ -34,6 +35,7 @@ pub struct Lyrics {
     settled: bool,
     revision: u64,
     following: Option<String>,
+    following_query: Option<LyricsQuery>,
     /// The answers looked at most recently, newest first.
     recent: VecDeque<(String, Found)>,
     store: Sheets,
@@ -43,6 +45,9 @@ pub struct Lyrics {
     /// Whether lyrics are on at all. While off, nothing is looked up and the sheet stays empty.
     enabled: bool,
     enabled_providers: Vec<String>,
+    /// The lookup permissions last applied, so changing either restarts the current sheet.
+    local_online: bool,
+    offline: bool,
     /// The order of the sources the answer on show was ranked by. A new order looks the track
     /// up again, from what is held, so the source now ranked first is the one shown.
     priority: Vec<String>,
@@ -83,16 +88,33 @@ impl Lyrics {
         })
         .detach();
         cx.observe(&queue, |this, _, cx| this.prefetch(cx)).detach();
+        cx.subscribe(&session, |this, _, event, cx| {
+            if !matches!(event, SessionEvent::LocalChanged) {
+                return;
+            }
+            this.recent.retain(|(id, _)| !music::is_local_id(id));
+            this.ahead = None;
+            this.ahead_of = None;
+            if this.following.as_deref().is_some_and(music::is_local_id) {
+                this.forget(cx);
+                this.follow(cx);
+            }
+        })
+        .detach();
         cx.observe(&settings, |this, settings, cx| {
             let settings = settings.read(cx);
             let on = settings.lyrics_enabled();
             let enabled = settings.lyrics_providers();
             let priority = settings.lyrics_provider_priority();
             let worded_first = settings.lyrics_word_synced_first();
+            let local_online = settings.lyrics_for_local_files();
+            let offline = settings.offline_mode();
             if on == this.enabled
                 && enabled == this.enabled_providers
                 && priority == this.priority
                 && worded_first == this.worded_first
+                && local_online == this.local_online
+                && offline == this.offline
             {
                 return;
             }
@@ -100,6 +122,8 @@ impl Lyrics {
             this.enabled_providers = enabled.to_vec();
             this.priority = priority;
             this.worded_first = worded_first;
+            this.local_online = local_online;
+            this.offline = offline;
             this.task = None;
             this.ahead = None;
             this.ahead_of = None;
@@ -124,12 +148,15 @@ impl Lyrics {
             settled: false,
             revision: 0,
             following: None,
+            following_query: None,
             recent: VecDeque::new(),
             store,
             unsaved: Vec::new(),
             providers,
             enabled,
             enabled_providers,
+            local_online: settings.read(cx).lyrics_for_local_files(),
+            offline: settings.read(cx).offline_mode(),
             priority,
             worded_first,
             playback,
@@ -160,6 +187,67 @@ impl Lyrics {
         self.hits.get(self.chosen)
     }
 
+    /// Looks up the lyrics for a song without changing the sheet the player follows.
+    pub(crate) fn for_song(
+        &self,
+        id: &str,
+        track: &Track,
+        cx: &App,
+    ) -> Task<Result<music::Lyrics, LyricsState>> {
+        let query = self.query(track, id, cx);
+        if self.following.as_deref() == Some(id)
+            && self.following_query.as_ref() == Some(&query)
+            && self.state == LyricsState::Ready
+            && let Some(hit) = self.current()
+        {
+            return Task::ready(Ok(hit.lyrics.clone()));
+        }
+
+        let settings = self.settings.read(cx);
+        let priority = settings.lyrics_provider_priority();
+        let worded_first = settings.lyrics_word_synced_first();
+        let (enabled, asked) = self.sources(id, cx);
+        let cached = match self.recent.iter().find(|(held, _)| held == id) {
+            Some((_, found)) => Task::ready(Some(found.clone())),
+            None => self.stored(id, track, cx),
+        };
+        let io = self.io.clone();
+
+        cx.background_executor().spawn(async move {
+            let cached = cached.await.unwrap_or_default();
+            let providers = cached.pending(asked, &query, &enabled);
+            let mut hits = cached.held(&enabled, &providers);
+            let all_failed = match providers.is_empty() {
+                true => false,
+                false => {
+                    let (sender, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+                    let search = query.clone();
+                    let worker = io.spawn(async move { gather(providers, search, sender).await });
+                    while let Some((_, mut found)) = incoming.recv().await {
+                        hits.append(&mut found);
+                    }
+                    join(worker)
+                        .await
+                        .map_err(|error| LyricsState::Failed(error.to_string()))?
+                        .is_empty()
+                }
+            };
+            if all_failed {
+                hits = cached.held(&enabled, &[]);
+            }
+
+            let instrumental = lyrics::instrumental(&query, &hits);
+            let ranked = ordered(&query, hits, &priority, worded_first);
+            let state = state_for(&ranked, instrumental);
+            if all_failed && state == LyricsState::Missing {
+                return Err(LyricsState::Failed(
+                    "all lyrics providers failed".to_owned(),
+                ));
+            }
+            ranked.into_iter().next().map(|hit| hit.lyrics).ok_or(state)
+        })
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -180,7 +268,7 @@ impl Lyrics {
         };
         let playback = self.playback.read(cx);
         let position = playback.shown_time(cx).0;
-        music::lyrics::active(lines, position)
+        lyrics::active(lines, position)
     }
 
     fn follow(&mut self, cx: &mut Context<Self>) {
@@ -194,9 +282,17 @@ impl Lyrics {
         let Some(id) = track.id.as_deref() else {
             return self.forget(cx);
         };
+        let query = self.query(track, id, cx);
         if self.following.as_deref() == Some(id) {
-            return;
+            if self.following_query.as_ref() == Some(&query) {
+                return;
+            }
+            self.task = None;
+            self.ahead = None;
+            self.ahead_of = None;
+            self.recent.retain(|(held, _)| held != id);
         }
+        self.following_query = Some(query);
         let (track, id) = (track.clone(), id.to_owned());
         self.following = Some(id.clone());
         self.chosen = 0;
@@ -231,7 +327,7 @@ impl Lyrics {
             .collect();
         let priority = settings.lyrics_provider_priority();
         let worded_first = settings.lyrics_word_synced_first();
-        let instrumental = music::lyrics::instrumental(query, &hits);
+        let instrumental = lyrics::instrumental(query, &hits);
         self.task = None;
         self.settled = true;
         self.hits = ordered(query, hits, &priority, worded_first);
@@ -261,8 +357,8 @@ impl Lyrics {
     }
 
     /// Reads the answer stored for `id` off the main thread.
-    fn stored(&self, id: &str, cx: &Context<Self>) -> Task<Option<Found>> {
-        let key = self.key(id, cx);
+    fn stored(&self, id: &str, track: &Track, cx: &App) -> Task<Option<Found>> {
+        let key = self.key(id, track, cx);
         let known: Vec<&'static str> = self
             .providers
             .iter()
@@ -279,16 +375,22 @@ impl Lyrics {
     /// One key per track. The stored answer covers every service that has replied, whichever
     /// are enabled now, and the selection is applied when it is shown. Services that replied
     /// empty are asked again while the stored answer holds nothing usable.
-    fn key(&self, id: &str, cx: &Context<Self>) -> String {
-        match self.session.read(cx).slug_for(id) {
+    fn key(&self, id: &str, track: &Track, cx: &App) -> String {
+        let key = match self.session.read(cx).slug_for(id) {
             Some(slug) => format!("{slug}:{id}:lyrics"),
             None => format!("{id}:lyrics"),
+        };
+        if !music::is_local_id(id) {
+            return key;
         }
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        (&track.name, &track.artists, &track.album, track.duration).hash(&mut hash);
+        format!("{key}:{:x}", hash.finish())
     }
 
     /// The providers a lookup for `id` may ask. The file's own lyrics are read only for a local
     /// file, and the services only when its metadata may go online.
-    fn asked(&self, id: &str, cx: &Context<Self>) -> Vec<Arc<dyn LyricsProvider>> {
+    fn asked(&self, id: &str, cx: &App) -> Vec<Arc<dyn LyricsProvider>> {
         let online = self.online(id, cx);
         let reads_file = self.reads_file(id, cx);
         let settings = self.settings.read(cx);
@@ -303,7 +405,23 @@ impl Lyrics {
             .collect()
     }
 
-    fn query(&self, track: &Track, id: &str, cx: &Context<Self>) -> LyricsQuery {
+    /// Sources whose cached sheets may be shown and sources this lookup may contact.
+    fn sources(&self, id: &str, cx: &App) -> (Vec<&'static str>, Vec<Arc<dyn LyricsProvider>>) {
+        let settings = self.settings.read(cx);
+        let enabled = self
+            .providers
+            .iter()
+            .map(|provider| provider.name())
+            .filter(|name| settings.lyrics_provider_enabled(name))
+            .collect();
+        let mut asked = self.asked(id, cx);
+        if crate::Network::offline(cx) {
+            asked.retain(|provider| provider.name() == LOCAL);
+        }
+        (enabled, asked)
+    }
+
+    fn query(&self, track: &Track, id: &str, cx: &App) -> LyricsQuery {
         let key = self.session.read(cx).slug_for(id).map(|provider| TrackKey {
             provider,
             id: id.to_owned(),
@@ -313,11 +431,11 @@ impl Lyrics {
 
     /// Whether the services may be asked about this track, which a local file only allows when
     /// the user lets its metadata go online.
-    fn online(&self, id: &str, cx: &Context<Self>) -> bool {
+    fn online(&self, id: &str, cx: &App) -> bool {
         !music::is_local_id(id) || self.settings.read(cx).lyrics_for_local_files()
     }
 
-    fn reads_file(&self, id: &str, cx: &Context<Self>) -> bool {
+    fn reads_file(&self, id: &str, cx: &App) -> bool {
         music::is_local_id(id) && self.settings.read(cx).lyrics_provider_enabled(LOCAL)
     }
 
@@ -339,6 +457,7 @@ impl Lyrics {
         }
         self.task = None;
         self.following = None;
+        self.following_query = None;
         self.hits.clear();
         self.chosen = 0;
         self.picked = false;
@@ -388,19 +507,10 @@ impl Lyrics {
         let settings = self.settings.read(cx);
         let priority = settings.lyrics_provider_priority();
         let worded_first = settings.lyrics_word_synced_first();
-        let enabled: Vec<&'static str> = self
-            .providers
-            .iter()
-            .map(|provider| provider.name())
-            .filter(|name| settings.lyrics_provider_enabled(name))
-            .collect();
-        let mut asked = self.asked(&id, cx);
-        // Offline mode reads a file's own lyrics and what the cache kept, and asks no service.
-        if crate::Network::offline(cx) {
-            asked.retain(|provider| provider.name() == LOCAL);
-        }
+        let (enabled, asked) = self.sources(&id, cx);
+        let key = self.key(&id, &track, cx);
         let remembered = self.recall(&id);
-        let stored = remembered.is_none().then(|| self.stored(&id, cx));
+        let stored = remembered.is_none().then(|| self.stored(&id, &track, cx));
         let query = self.query(&track, &id, cx);
         let io = self.io.clone();
         cx.spawn(async move |this, cx| {
@@ -414,14 +524,7 @@ impl Lyrics {
                 this.update(cx, |this, _| this.hold(id, held)).ok();
             }
             let cached = cached.unwrap_or_default();
-            // Services that replied empty are asked again while nothing usable is stored:
-            // catalogues grow, and the one source that had anything may since have been
-            // switched off, leaving a stored answer with no enabled hits.
-            let stored = cached.usable(&query, &enabled);
-            let providers: Vec<Arc<dyn LyricsProvider>> = asked
-                .into_iter()
-                .filter(|provider| !stored || !cached.covers(provider))
-                .collect();
+            let providers = cached.pending(asked, &query, &enabled);
             if providers.is_empty() {
                 this.update(cx, |this, cx| {
                     if this.finished(&id) {
@@ -434,17 +537,7 @@ impl Lyrics {
             }
 
             // The cached hits from enabled sources go in first, as if they had just arrived.
-            let held: Vec<LyricsHit> = cached
-                .hits
-                .iter()
-                .filter(|hit| enabled.contains(&hit.source))
-                .filter(|hit| {
-                    !providers
-                        .iter()
-                        .any(|provider| provider.name() == hit.source)
-                })
-                .cloned()
-                .collect();
+            let held = cached.held(&enabled, &providers);
             let (sender, mut incoming) = tokio::sync::mpsc::unbounded_channel();
             if !held.is_empty() {
                 sender.send((None, held)).ok();
@@ -488,9 +581,9 @@ impl Lyrics {
                 match answered {
                     Ok(answered) => {
                         crate::Network::reached(cx);
-                        this.keep(id, cached, &hits, answered, cx);
+                        this.keep(id, key, cached, &hits, answered, cx);
                         if current {
-                            let instrumental = music::lyrics::instrumental(&ranking, &hits);
+                            let instrumental = lyrics::instrumental(&ranking, &hits);
                             let ranked = ordered(&ranking, hits, &priority, worded_first);
                             this.settle(ranked, displayed.as_ref(), instrumental, cx);
                         }
@@ -574,6 +667,7 @@ impl Lyrics {
     fn keep(
         &mut self,
         id: String,
+        key: String,
         mut found: Found,
         hits: &[LyricsHit],
         answered: Vec<&'static str>,
@@ -598,7 +692,6 @@ impl Lyrics {
                 }
             }
             if !found.hits.is_empty() {
-                let key = self.key(&id, cx);
                 self.unsaved
                     .push(Sheets::unsaved(key, &found.hits, &found.answered));
                 self.schedule_save(cx);
@@ -688,12 +781,35 @@ struct Found {
 }
 
 impl Found {
+    /// Sources that still need asking. Retry empty answers when none can be shown.
+    fn pending(
+        &self,
+        mut asked: Vec<Arc<dyn LyricsProvider>>,
+        query: &LyricsQuery,
+        enabled: &[&str],
+    ) -> Vec<Arc<dyn LyricsProvider>> {
+        if self.usable(query, enabled) {
+            asked.retain(|provider| !self.covers(provider));
+        }
+        asked
+    }
+
+    /// Enabled sheets whose sources will not be asked for a fresh answer.
+    fn held(&self, enabled: &[&str], pending: &[Arc<dyn LyricsProvider>]) -> Vec<LyricsHit> {
+        self.hits
+            .iter()
+            .filter(|hit| enabled.contains(&hit.source))
+            .filter(|hit| !pending.iter().any(|provider| provider.name() == hit.source))
+            .cloned()
+            .collect()
+    }
+
     /// Whether an enabled source has lyrics that can be shown, or confirms an instrumental.
     fn usable(&self, query: &LyricsQuery, enabled: &[impl AsRef<str>]) -> bool {
         self.hits.iter().any(|hit| {
             enabled.iter().any(|name| name.as_ref() == hit.source)
-                && (music::lyrics::eligible(query, hit)
-                    || (hit.instrumental && music::lyrics::matched(query, hit)))
+                && (lyrics::eligible(query, hit)
+                    || (hit.instrumental && lyrics::matched(query, hit)))
         })
     }
 
@@ -743,7 +859,7 @@ mod tests {
 
     #[test]
     fn a_displayed_karaoke_result_stays_selected_after_final_ranking() {
-        let plain = hit("plain", Sheet::plain("line"));
+        let plain = hit("plain", lyrics::plain("line"));
         let displayed = hit(
             "karaoke",
             Sheet::Synced {

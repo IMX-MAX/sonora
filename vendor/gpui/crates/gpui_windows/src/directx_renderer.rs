@@ -1,4 +1,5 @@
 use std::{
+    ops::Range,
     slice,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -27,13 +28,12 @@ use gpui::*;
 
 pub(crate) const DISABLE_DIRECT_COMPOSITION: &str = "GPUI_DISABLE_DIRECT_COMPOSITION";
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
-// This configuration is used for MSAA rendering on paths only, and it's guaranteed to be supported by DirectX 11.
-const PATH_MULTISAMPLE_COUNT: u32 = 4;
-/// How deeply filtered layers can nest before the innermost ones stop being filtered.
-const LAYER_DEPTH: usize = 4;
+/// How deeply filtered layers can nest before the innermost ones stop being filtered. Each depth
+/// keeps one offscreen target, made the first time a frame nests that deep.
+const LAYER_DEPTH: usize = 8;
 /// How long an offscreen target may go unused before its memory is given back. A frame with a
-/// blur, layer or path on screen touches its targets every time, so only targets that nothing
-/// on screen draws through are released.
+/// blur or layer on screen touches its targets every time, so only targets that nothing on
+/// screen draws through are released.
 const IDLE_RELEASE: Duration = Duration::from_secs(2);
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
@@ -74,6 +74,7 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    device_context1: Option<ID3D11DeviceContext1>,
     dxgi_device: Option<IDXGIDevice>,
     annotation: Option<ID3DUserDefinedAnnotation>,
 }
@@ -83,9 +84,8 @@ struct DirectXResources {
     swap_chain: IDXGISwapChain1,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
-
-    /// Path intermediate textures (with MSAA), created by the first frame that draws a path.
-    paths: Option<PathTargets>,
+    depth_stencil_texture: Option<ID3D11Texture2D>,
+    depth_stencil_view: Option<ID3D11DepthStencilView>,
 
     // Offscreen targets the frame blurs and masks through
     filters: FilterTargets,
@@ -118,18 +118,21 @@ enum FilterTarget {
     Frame,
     /// The target a filtered layer is drawn into, by nesting depth.
     Layer(usize),
-    /// One blur level, the frame's size halved as many times as its index. Level zero holds a
-    /// finished gaussian.
+    /// One blur level, the frame's size halved as many times as its index and rounded up, so the
+    /// last texel of a level can hang past the frame's edge. Level zero holds a finished blur.
     Level(usize),
     /// Where a gaussian keeps its pass across before the pass down.
     Scratch,
+    /// Where the gaussian at the deepest level of a pyramid keeps its pass across, at that
+    /// level's size.
+    Spread(usize),
 }
 
 impl FilterTarget {
     /// How many times smaller than the frame the target is on each side.
     fn shrink(self) -> u32 {
         match self {
-            Self::Level(level) => 1 << level,
+            Self::Level(level) | Self::Spread(level) => 1 << level,
             Self::Frame | Self::Layer(_) | Self::Scratch | Self::Backdrop => 1,
         }
     }
@@ -144,7 +147,8 @@ struct FilterTargets {
     frame: Option<Scratch>,
     backdrop: Option<Scratch>,
     layers: [Option<Scratch>; LAYER_DEPTH],
-    levels: [Option<Scratch>; KAWASE_LEVELS + 1],
+    levels: [Option<Scratch>; BLUR_LEVELS + 1],
+    spreads: [Option<Scratch>; BLUR_LEVELS + 1],
     scratch: Option<Scratch>,
 }
 
@@ -157,6 +161,7 @@ impl FilterTargets {
             backdrop: None,
             layers: std::array::from_fn(|_| None),
             levels: std::array::from_fn(|_| None),
+            spreads: std::array::from_fn(|_| None),
             scratch: None,
         }
     }
@@ -168,6 +173,7 @@ impl FilterTargets {
             FilterTarget::Layer(depth) => &mut self.layers[depth.min(LAYER_DEPTH - 1)],
             FilterTarget::Level(level) => &mut self.levels[level],
             FilterTarget::Scratch => &mut self.scratch,
+            FilterTarget::Spread(level) => &mut self.spreads[level],
         }
     }
 
@@ -180,6 +186,7 @@ impl FilterTargets {
             FilterTarget::Layer(depth) => &self.layers[depth.min(LAYER_DEPTH - 1)],
             FilterTarget::Level(level) => &self.levels[level],
             FilterTarget::Scratch => &self.scratch,
+            FilterTarget::Spread(level) => &self.spreads[level],
         };
         slot.as_ref()
             .map(|scratch| &scratch.texture)
@@ -195,7 +202,7 @@ impl FilterTargets {
         now: Instant,
     ) -> Result<RenderTexture> {
         let shrink = target.shrink();
-        let (width, height) = (self.width / shrink, self.height / shrink);
+        let (width, height) = (self.width.div_ceil(shrink), self.height.div_ceil(shrink));
         let slot = self.slot(target);
         if slot.is_none() {
             *slot = Some(Scratch {
@@ -214,6 +221,7 @@ impl FilterTargets {
             .chain(std::iter::once(&mut self.backdrop))
             .chain(self.layers.iter_mut())
             .chain(self.levels.iter_mut())
+            .chain(self.spreads.iter_mut())
             .chain(std::iter::once(&mut self.scratch));
         for slot in slots {
             if slot
@@ -224,15 +232,6 @@ impl FilterTargets {
             }
         }
     }
-}
-
-/// The textures paths are rasterized through, made for the swap chain's size.
-struct PathTargets {
-    texture: ID3D11Texture2D,
-    srv: Option<ID3D11ShaderResourceView>,
-    msaa_texture: ID3D11Texture2D,
-    msaa_view: Option<ID3D11RenderTargetView>,
-    used: Instant,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -249,10 +248,13 @@ struct FilterParams {
     fade_left: f32,
     fade_right: f32,
     translation: [f32; 2],
+    /// How many texels of the texture a blur pass reads hold the frame. A blur level rounds its
+    /// size up, so its last texel can hang past the frame's edge.
+    extent: [f32; 2],
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<FilterParams>() == 20 * std::mem::size_of::<f32>());
+    assert!(std::mem::size_of::<FilterParams>() == 22 * std::mem::size_of::<f32>());
     assert!(std::mem::offset_of!(FilterParams, source_bounds) == 0);
     assert!(std::mem::offset_of!(FilterParams, fade_bounds) == 16);
     assert!(std::mem::offset_of!(FilterParams, direction) == 32);
@@ -264,28 +266,31 @@ const _: () = {
     assert!(std::mem::offset_of!(FilterParams, fade_left) == 64);
     assert!(std::mem::offset_of!(FilterParams, fade_right) == 68);
     assert!(std::mem::offset_of!(FilterParams, translation) == 72);
+    assert!(std::mem::offset_of!(FilterParams, extent) == 80);
 };
 
 #[derive(Clone, Copy)]
 enum Pass {
     Gaussian,
-    KawaseDown,
-    KawaseUp,
+    PyramidDown,
+    PyramidUp,
 }
 
 struct DirectXRenderPipelines {
     backdrop_pipeline: PipelineState<Backdrop>,
     backdrop_punch: Shading,
     gaussian_pipeline: PipelineState<FilterParams>,
-    kawase_down_pipeline: PipelineState<FilterParams>,
-    kawase_up_pipeline: PipelineState<FilterParams>,
+    pyramid_down_pipeline: PipelineState<FilterParams>,
+    pyramid_up_pipeline: PipelineState<FilterParams>,
     blit_pipeline: PipelineState<FilterParams>,
     composite_pipeline: PipelineState<FilterParams>,
     mask_pipeline: PipelineState<FilterParams>,
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
-    path_rasterization_pipeline: PipelineState<PathRasterizationSprite>,
-    path_sprite_pipeline: PipelineState<PathSprite>,
+    opaque_quad_pipeline: OpaqueQuadPipeline,
+    path_tile_pipeline: PipelineState<PathTile>,
+    path_curves: StructuredBuffer<PathCurve>,
+    path_paints: StructuredBuffer<PathPaint>,
     underline_pipeline: PipelineState<Underline>,
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
@@ -342,12 +347,14 @@ impl DirectXRendererDevices {
             Some(device.cast().context("Creating DXGI device")?)
         };
         let annotation = device_context.cast().ok();
+        let device_context1 = device_context.cast().ok();
 
         Ok(Self {
             adapter: adapter.clone(),
             dxgi_factory: dxgi_factory.clone(),
             device: device.clone(),
             device_context: device_context.clone(),
+            device_context1,
             dxgi_device,
             annotation,
         })
@@ -406,7 +413,7 @@ impl DirectXRenderer {
         self.atlas.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4]) -> Result<()> {
+    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -422,7 +429,8 @@ impl DirectXRenderer {
                 grayscale_enhanced_contrast: self.font_info.grayscale_enhanced_contrast,
                 subpixel_enhanced_contrast: self.font_info.subpixel_enhanced_contrast,
                 is_bgr: self.font_info.is_bgr as u32,
-                _pad: [0; 3],
+                depth_scale,
+                _pad: [0; 2],
             }],
         )?;
         unsafe {
@@ -433,8 +441,21 @@ impl DirectXRenderer {
                     .context("missing render target view")?,
                 clear_color,
             );
-            device_context
-                .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
+            if DEPTH_PREPASS {
+                device_context.ClearDepthStencilView(
+                    resources
+                        .depth_stencil_view
+                        .as_ref()
+                        .context("missing depth stencil view")?,
+                    D3D11_CLEAR_DEPTH.0,
+                    0.0,
+                    0,
+                );
+            }
+            device_context.OMSetRenderTargets(
+                Some(slice::from_ref(&resources.render_target_view)),
+                resources.depth_stencil_view.as_ref(),
+            );
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
             device_context
                 .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
@@ -447,6 +468,13 @@ impl DirectXRenderer {
         self.reset_scissor()?;
 
         Ok(())
+    }
+
+    fn discard_depth_buffer(&self) -> Option<()> {
+        let context1 = self.devices.as_ref()?.device_context1.as_ref()?;
+        let depth_stencil_view = self.resources.as_ref()?.depth_stencil_view.as_ref()?;
+        unsafe { context1.DiscardView(depth_stencil_view) };
+        Some(())
     }
 
     #[inline]
@@ -603,11 +631,9 @@ impl DirectXRenderer {
         Ok(())
     }
 
-    /// Blurs a source and returns the target holding the result. A narrow blur comes back at
-    /// full size, a wide one at the level [`Kawase::settled`] names, and whatever samples it
-    /// stretches it back up. A source that is the layer at depth `spare` is read by nothing
-    /// else, so a gaussian writes its result back into it rather than into a full-size target of
-    /// its own.
+    /// Blurs a source and returns the target holding the result, at full size. A source that is
+    /// the layer at depth `spare` is read by nothing else, so the blur writes its result back
+    /// into it rather than into a full-size target of its own.
     fn blur_source(
         &mut self,
         source: Option<ID3D11ShaderResourceView>,
@@ -617,7 +643,7 @@ impl DirectXRenderer {
     ) -> Result<Option<ID3D11ShaderResourceView>> {
         match BlurPasses::for_sigma(sigma) {
             BlurPasses::Gaussian(sigma) => self.gaussian_blur(source, spare, sigma, clip),
-            BlurPasses::Kawase(kawase) => self.kawase_blur(source, kawase, clip),
+            BlurPasses::Pyramid(pyramid) => self.pyramid_blur(source, spare, pyramid, clip),
         }
     }
 
@@ -631,14 +657,20 @@ impl DirectXRenderer {
         sigma: f32,
         clip: Option<Bounds<ScaledPixels>>,
     ) -> Result<Option<ID3D11ShaderResourceView>> {
+        let extent = {
+            let resources = self.resources.as_ref().context("resources missing")?;
+            [resources.viewport.Width, resources.viewport.Height]
+        };
         let across = FilterParams {
             direction: [1., 0.],
             radius: sigma,
+            extent,
             ..Default::default()
         };
         let down = FilterParams {
             direction: [0., 1.],
             radius: sigma,
+            extent,
             ..Default::default()
         };
         let region = |renderer: &Self, margin: f32| match clip {
@@ -665,49 +697,82 @@ impl DirectXRenderer {
         )
     }
 
-    /// Blurs a source with a dual Kawase blur and returns the level it settled at.
-    fn kawase_blur(
+    /// Blurs a source with a [`Pyramid`]: down to the deepest level, a gaussian across and down
+    /// there, and back up to full size. Returns what the last pass wrote: level zero, or the
+    /// `spare` layer it came from.
+    fn pyramid_blur(
         &mut self,
         source: Option<ID3D11ShaderResourceView>,
-        kawase: Kawase,
+        spare: Option<usize>,
+        pyramid: Pyramid,
         clip: Option<Bounds<ScaledPixels>>,
     ) -> Result<Option<ID3D11ShaderResourceView>> {
-        let params = FilterParams {
-            radius: kawase.offset,
-            ..Default::default()
+        let deepest = pyramid.levels;
+        let frame = {
+            let resources = self.resources.as_ref().context("resources missing")?;
+            (resources.viewport.Width, resources.viewport.Height)
         };
-        // Every pass covers the clip grown by what all the passes together read. The targets are
-        // never cleared, so a pass reads stale texels past the edge of what the one before it
-        // wrote, but they only creep inwards by what the later passes read, which this margin
-        // already holds. A texel more keeps the final bilinear sample on the clip's edge clean.
-        let reach = kawase.reach();
-        let region = |renderer: &Self, level: usize| match clip {
-            Some(clip) => {
-                let shrink = 1u32 << level;
-                renderer.scissor(clip.dilate(ScaledPixels(reach + shrink as f32)), shrink)
+        // A pass reads a level of its own, so each gets its own parameters, which carry how
+        // much of that level holds the frame.
+        let params = |level: usize, direction: [f32; 2], radius: f32| {
+            let shrink = (1u32 << level) as f32;
+            FilterParams {
+                direction,
+                radius,
+                extent: [frame.0 / shrink, frame.1 / shrink],
+                ..Default::default()
             }
+        };
+        // The targets are never cleared, so a pass reads stale texels past what the one before
+        // it wrote. Each pass writes the clip grown by everything the passes after it read, which
+        // keeps those stale texels out of the clip.
+        let region = |renderer: &Self, level: usize, margin: f32| match clip {
+            Some(clip) => renderer.scissor(clip.dilate(ScaledPixels(margin)), 1 << level),
             None => Ok(None),
         };
 
         let mut from = source;
-        for level in 1..=kawase.levels {
-            let within = region(self, level)?;
+        for level in 1..=deepest {
+            let within = region(self, level, pyramid.down_margin(level))?;
             from = self.filter_pass(
-                Pass::KawaseDown,
+                Pass::PyramidDown,
                 from,
                 FilterTarget::Level(level),
-                Some(params),
+                Some(params(level - 1, [0., 0.], 0.)),
                 within,
             )?;
         }
-        let within = region(self, kawase.settled)?;
-        self.filter_pass(
-            Pass::KawaseUp,
+        let within = region(self, deepest, pyramid.across_margin())?;
+        from = self.filter_pass(
+            Pass::Gaussian,
             from,
-            FilterTarget::Level(kawase.settled),
-            Some(params),
+            FilterTarget::Spread(deepest),
+            Some(params(deepest, [1., 0.], pyramid.sigma)),
             within,
-        )
+        )?;
+        let within = region(self, deepest, pyramid.along_margin())?;
+        from = self.filter_pass(
+            Pass::Gaussian,
+            from,
+            FilterTarget::Level(deepest),
+            Some(params(deepest, [0., 1.], pyramid.sigma)),
+            within,
+        )?;
+        for level in (0..deepest).rev() {
+            let within = region(self, level, pyramid.up_margin(level))?;
+            let target = match (level, spare) {
+                (0, Some(depth)) => FilterTarget::Layer(depth),
+                _ => FilterTarget::Level(level),
+            };
+            from = self.filter_pass(
+                Pass::PyramidUp,
+                from,
+                target,
+                Some(params(level + 1, [0., 0.], 0.)),
+                within,
+            )?;
+        }
+        Ok(from)
     }
 
     /// Draws one full-screen pass of a filter into a blur target, returning what it wrote. The
@@ -751,8 +816,8 @@ impl DirectXRenderer {
 
         let pipeline = match pass {
             Pass::Gaussian => &mut self.pipelines.gaussian_pipeline,
-            Pass::KawaseDown => &mut self.pipelines.kawase_down_pipeline,
-            Pass::KawaseUp => &mut self.pipelines.kawase_up_pipeline,
+            Pass::PyramidDown => &mut self.pipelines.pyramid_down_pipeline,
+            Pass::PyramidUp => &mut self.pipelines.pyramid_up_pipeline,
         };
         pipeline.update_buffer(&device, &device_context, &[params.unwrap_or_default()])?;
         pipeline.draw_range_with_texture(
@@ -1042,9 +1107,10 @@ impl DirectXRenderer {
             .handle_device_lost(&devices.device, &devices.device_context);
 
         unsafe {
-            devices
-                .device_context
-                .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
+            devices.device_context.OMSetRenderTargets(
+                Some(slice::from_ref(&resources.render_target_view)),
+                resources.depth_stencil_view.as_ref(),
+            );
         }
         self.devices = Some(devices);
         self.resources = Some(resources);
@@ -1082,10 +1148,14 @@ impl DirectXRenderer {
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
         self.frame_time = Instant::now();
-        self.pre_draw(&match background_appearance {
-            WindowBackgroundAppearance::Opaque => [1.0f32; 4],
-            _ => [0.0f32; 4],
-        })?;
+        let depth_scale = quad_depth_scale(scene.quads.len());
+        self.pre_draw(
+            &match background_appearance {
+                WindowBackgroundAppearance::Opaque => [1.0f32; 4],
+                _ => [0.0f32; 4],
+            },
+            depth_scale,
+        )?;
         self.upload_scene_buffers(scene)?;
 
         // Backdrops read what the frame has drawn so far, which the swap chain cannot be sampled
@@ -1114,6 +1184,19 @@ impl DirectXRenderer {
             .as_ref()
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
+
+        if DEPTH_PREPASS && !scene.quads.is_empty() {
+            let _annotation = annotation.as_ref().map(|annotation| {
+                Annotation::new(
+                    annotation,
+                    HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
+                )
+            });
+            self.draw_opaque_quads(scene.quads.len())?;
+        }
+
+        let mut quad_cursor: u32 = 0;
+        let mut path_tile_cursor = 0;
         for batch in scene.batches() {
             let _annotation = annotation
                 .as_ref()
@@ -1162,17 +1245,33 @@ impl DirectXRenderer {
                 spans.push(layer.destination_clip());
             }
 
+            // Quad shaders assign each quad its own depth.
+            // In every other batch type, the depth is fixed to the position of the quad cursor.
+            if DEPTH_PREPASS {
+                if matches!(&batch, PrimitiveBatch::Quads(_)) {
+                    self.set_viewport_depth_range(0.0, 1.0)?;
+                } else {
+                    let depth = quad_depth(quad_cursor, depth_scale);
+                    self.set_viewport_depth_range(depth, depth)?;
+                }
+            }
+
             match batch {
                 PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
-                PrimitiveBatch::Quads(range) => self.draw_quads(range.start, range.len()),
+                PrimitiveBatch::Quads(range) => {
+                    quad_cursor += range.len() as u32;
+                    self.draw_quads(range.start, range.len())
+                }
                 PrimitiveBatch::Shaders { shader, range } => {
                     self.draw_custom_shaders(shader, range.start, range.len())
                 }
                 PrimitiveBatch::Paths(range) => {
-                    let paths = &scene.paths[range];
-                    self.draw_paths_to_intermediate(paths)?;
-                    self.resume_target(&stack, mirrored)?;
-                    self.draw_paths_from_intermediate(paths)
+                    let tiles_start = path_tile_cursor;
+                    path_tile_cursor += scene.paths[range]
+                        .iter()
+                        .map(PaintedPath::tile_count)
+                        .sum::<usize>();
+                    self.draw_paths(tiles_start..path_tile_cursor)
                 }
                 PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
                 PrimitiveBatch::MonochromeSprites { texture_id, range } => {
@@ -1200,6 +1299,8 @@ impl DirectXRenderer {
                     Ok(())
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                // Native views are only composited on macOS.
+                PrimitiveBatch::NativeViews(_) => Ok(()),
             }
             .with_context(|| {
                 format!(
@@ -1227,6 +1328,7 @@ impl DirectXRenderer {
             self.blit_frame()?;
         }
 
+        self.discard_depth_buffer();
         Ok(())
     }
 
@@ -1244,13 +1346,6 @@ impl DirectXRenderer {
             return;
         };
         resources.filters.release_idle(now);
-        if resources
-            .paths
-            .as_ref()
-            .is_some_and(|paths| now.duration_since(paths.used) >= IDLE_RELEASE)
-        {
-            resources.paths = None;
-        }
     }
 
     /// One filter target, created if no frame has drawn through it since it was last released.
@@ -1262,29 +1357,6 @@ impl DirectXRenderer {
             .context("resources missing")?
             .filters
             .touch(device, target, now)
-    }
-
-    /// The path textures, created if no frame has drawn a path since they were last released.
-    fn path_targets(&mut self) -> Result<&PathTargets> {
-        let now = self.frame_time;
-        let (width, height) = (self.width, self.height);
-        let device = &self.devices.as_ref().context("devices missing")?.device;
-        let resources = self.resources.as_mut().context("resources missing")?;
-        if resources.paths.is_none() {
-            let (texture, srv) = create_path_intermediate_texture(device, width, height)?;
-            let (msaa_texture, msaa_view) =
-                create_path_intermediate_msaa_texture_and_view(device, width, height)?;
-            resources.paths = Some(PathTargets {
-                texture,
-                srv,
-                msaa_texture,
-                msaa_view,
-                used: now,
-            });
-        }
-        let paths = resources.paths.as_mut().context("missing path targets")?;
-        paths.used = now;
-        Ok(paths)
     }
 
     /// Render `scene` to an offscreen CPU image **without presenting** so
@@ -1365,6 +1437,36 @@ impl DirectXRenderer {
             .context("Failed to build RgbaImage from staging readback")
     }
 
+    fn set_viewport_depth_range(&self, minimum_depth: f32, maximum_depth: f32) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        // Equal endpoints collapse every shader depth to the same value.
+        let viewport = D3D11_VIEWPORT {
+            MinDepth: minimum_depth,
+            MaxDepth: maximum_depth,
+            ..resources.viewport
+        };
+        unsafe {
+            devices
+                .device_context
+                .RSSetViewports(Some(slice::from_ref(&viewport)))
+        };
+        Ok(())
+    }
+
+    fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        self.pipelines.opaque_quad_pipeline.draw(
+            &devices.device_context,
+            &self.pipelines.quad_pipeline,
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
+            quad_count as u32,
+        )
+    }
+
     pub(crate) fn resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
         let width = new_size.width.0.max(1) as u32;
         let height = new_size.height.0.max(1) as u32;
@@ -1401,9 +1503,10 @@ impl DirectXRenderer {
         resources.recreate_resources(devices, width, height)?;
 
         unsafe {
-            devices
-                .device_context
-                .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
+            devices.device_context.OMSetRenderTargets(
+                Some(slice::from_ref(&resources.render_target_view)),
+                resources.depth_stencil_view.as_ref(),
+            );
         }
 
         Ok(())
@@ -1442,6 +1545,27 @@ impl DirectXRenderer {
                 &devices.device_context,
                 &scene.shaders,
             )?;
+        }
+
+        if !scene.paths.is_empty() {
+            let mut paints = Vec::with_capacity(scene.paths.len());
+            let mut curves = Vec::new();
+            let mut tiles = Vec::new();
+            for path in &scene.paths {
+                path.append_to(&mut paints, &mut curves, &mut tiles);
+            }
+
+            self.pipelines.path_tile_pipeline.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &tiles,
+            )?;
+            self.pipelines
+                .path_curves
+                .write(&devices.device, &devices.device_context, &curves)?;
+            self.pipelines
+                .path_paints
+                .write(&devices.device, &devices.device_context, &paints)?;
         }
 
         if !scene.underlines.is_empty() {
@@ -1531,118 +1655,34 @@ impl DirectXRenderer {
         )
     }
 
-    fn draw_paths_to_intermediate(&mut self, paths: &[Path<ScaledPixels>]) -> Result<()> {
-        if paths.is_empty() {
+    /// Draws a range of the frame's path tiles. The curves and paints are bound here for every
+    /// draw rather than once per frame, since a custom shader takes register `t2` for its
+    /// instances.
+    fn draw_paths(&mut self, tile_range: Range<usize>) -> Result<()> {
+        if tile_range.is_empty() {
             return Ok(());
         }
-
-        let (texture, msaa_texture, msaa_view) = {
-            let targets = self.path_targets()?;
-            (
-                targets.texture.clone(),
-                targets.msaa_texture.clone(),
-                targets.msaa_view.clone(),
-            )
-        };
         let devices = self.devices.as_ref().context("devices missing")?;
-        // Clear intermediate MSAA texture
+        let buffers = [
+            self.pipelines.path_curves.view.clone(),
+            self.pipelines.path_paints.view.clone(),
+        ];
         unsafe {
-            devices.device_context.ClearRenderTargetView(
-                msaa_view.as_ref().context("missing path target")?,
-                &[0.0; 4],
-            );
-            // Set intermediate MSAA texture as render target
             devices
                 .device_context
-                .OMSetRenderTargets(Some(slice::from_ref(&msaa_view)), None);
+                .VSSetShaderResources(2, Some(&buffers));
+            devices
+                .device_context
+                .PSSetShaderResources(2, Some(&buffers));
         }
-
-        // Collect all vertices and sprites for a single draw call
-        let mut vertices = Vec::new();
-
-        for path in paths {
-            vertices.extend(path.vertices.iter().map(|v| PathRasterizationSprite {
-                xy_position: v.xy_position,
-                st_position: v.st_position,
-                color: path.color,
-                bounds: path.clipped_bounds(),
-            }));
-        }
-
-        self.pipelines.path_rasterization_pipeline.update_buffer(
-            &devices.device,
+        self.pipelines.path_tile_pipeline.draw_range(
             &devices.device_context,
-            &vertices,
-        )?;
-
-        self.pipelines.path_rasterization_pipeline.draw(
-            &devices.device_context,
-            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-            vertices.len() as u32,
-            1,
-        )?;
-
-        // Resolve MSAA to non-MSAA intermediate texture
-        unsafe {
-            devices.device_context.ResolveSubresource(
-                &texture,
-                0,
-                &msaa_texture,
-                0,
-                RENDER_TARGET_FORMAT,
-            );
-        }
-
-        Ok(())
-    }
-
-    fn draw_paths_from_intermediate(&mut self, paths: &[Path<ScaledPixels>]) -> Result<()> {
-        let Some(first_path) = paths.first() else {
-            return Ok(());
-        };
-
-        // When copying paths from the intermediate texture to the drawable,
-        // each pixel must only be copied once, in case of transparent paths.
-        //
-        // If all paths have the same draw order, then their bounds are all
-        // disjoint, so we can copy each path's bounds individually. If this
-        // batch combines different draw orders, we perform a single copy
-        // for a minimal spanning rect.
-        let sprites = if paths.last().unwrap().order == first_path.order {
-            paths
-                .iter()
-                .map(|path| PathSprite {
-                    bounds: path.clipped_bounds(),
-                })
-                .collect::<Vec<_>>()
-        } else {
-            let mut bounds = first_path.clipped_bounds();
-            for path in paths.iter().skip(1) {
-                bounds = bounds.union(&path.clipped_bounds());
-            }
-            vec![PathSprite { bounds }]
-        };
-
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_ref().context("resources missing")?;
-        self.pipelines.path_sprite_pipeline.update_buffer(
-            &devices.device,
-            &devices.device_context,
-            &sprites,
-        )?;
-
-        // Draw the sprites with the path texture
-        self.pipelines.path_sprite_pipeline.draw_with_texture(
-            &devices.device_context,
-            slice::from_ref(
-                &resources
-                    .paths
-                    .as_ref()
-                    .context("missing path targets")?
-                    .srv,
-            ),
-            slice::from_ref(&self.globals.sampler),
-            sprites.len() as u32,
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
+            tile_range.start as u32,
+            tile_range.len() as u32,
         )
     }
 
@@ -1771,15 +1811,19 @@ impl DirectXRenderer {
             0x8086 => "Intel Corporation".to_string(),
             id => format!("Unknown Vendor (ID: {:#X})", id),
         };
-        let driver_version = match desc.VendorId {
-            0x10DE => nvidia::get_driver_version(),
-            0x1002 => amd::get_driver_version(),
-            // For Intel and other vendors, we use the DXGI API to get the driver version.
-            _ => dxgi::get_driver_version(&devices.adapter),
-        }
-        .context("Failed to get gpu driver info")
-        .log_err()
-        .unwrap_or("Unknown Driver".to_string());
+        let driver_version = unsafe { devices.adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+            .map(|version| {
+                format!(
+                    "{}.{}.{}.{}",
+                    version >> 48,
+                    (version >> 32) & 0xFFFF,
+                    (version >> 16) & 0xFFFF,
+                    version & 0xFFFF
+                )
+            })
+            .context("Failed to get gpu driver info")
+            .log_err()
+            .unwrap_or("Unknown Driver".to_string());
         Ok(GpuSpecs {
             is_software_emulated,
             device_name,
@@ -1827,8 +1871,13 @@ impl DirectXResources {
             )?
         };
 
-        let (render_target, render_target_view, viewport) =
-            create_resources(devices, &swap_chain, width, height)?;
+        let (
+            render_target,
+            render_target_view,
+            depth_stencil_texture,
+            depth_stencil_view,
+            viewport,
+        ) = create_resources(devices, &swap_chain, width, height)?;
         let filters = FilterTargets::new(width, height);
         set_rasterizer_state(&devices.device, &devices.device_context)?;
 
@@ -1837,7 +1886,8 @@ impl DirectXResources {
             filters,
             render_target: Some(render_target),
             render_target_view,
-            paths: None,
+            depth_stencil_texture,
+            depth_stencil_view,
             viewport,
         })
     }
@@ -1849,13 +1899,19 @@ impl DirectXResources {
         width: u32,
         height: u32,
     ) -> Result<()> {
-        let (render_target, render_target_view, viewport) =
-            create_resources(devices, &self.swap_chain, width, height)?;
+        let (
+            render_target,
+            render_target_view,
+            depth_stencil_texture,
+            depth_stencil_view,
+            viewport,
+        ) = create_resources(devices, &self.swap_chain, width, height)?;
         // The offscreen targets are rebuilt at the new size by the first frame that needs them.
         self.filters = FilterTargets::new(width, height);
-        self.paths = None;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
+        self.depth_stencil_texture = depth_stencil_texture;
+        self.depth_stencil_view = depth_stencil_view;
         self.viewport = viewport;
         Ok(())
     }
@@ -1885,17 +1941,17 @@ impl DirectXRenderPipelines {
             1,
             create_blend_state_opaque(device)?,
         )?;
-        let kawase_down_pipeline = PipelineState::new(
+        let pyramid_down_pipeline = PipelineState::new(
             device,
-            "kawase_down_pipeline",
-            ShaderModule::KawaseDown,
+            "pyramid_down_pipeline",
+            ShaderModule::PyramidDown,
             1,
             create_blend_state_opaque(device)?,
         )?;
-        let kawase_up_pipeline = PipelineState::new(
+        let pyramid_up_pipeline = PipelineState::new(
             device,
-            "kawase_up_pipeline",
-            ShaderModule::KawaseUp,
+            "pyramid_up_pipeline",
+            ShaderModule::PyramidUp,
             1,
             create_blend_state_opaque(device)?,
         )?;
@@ -1934,20 +1990,15 @@ impl DirectXRenderPipelines {
             64,
             create_blend_state(device)?,
         )?;
-        let path_rasterization_pipeline = PipelineState::new(
+        let path_tile_pipeline = PipelineState::new(
             device,
-            "path_rasterization_pipeline",
-            ShaderModule::PathRasterization,
-            32,
-            create_blend_state_for_path_rasterization(device)?,
+            "path_tile_pipeline",
+            ShaderModule::PathTile,
+            64,
+            create_blend_state(device)?,
         )?;
-        let path_sprite_pipeline = PipelineState::new(
-            device,
-            "path_sprite_pipeline",
-            ShaderModule::PathSprite,
-            4,
-            create_blend_state_for_path_sprite(device)?,
-        )?;
+        let path_curves = StructuredBuffer::new(device, "path_curves", 256)?;
+        let path_paints = StructuredBuffer::new(device, "path_paints", 64)?;
         let underline_pipeline = PipelineState::new(
             device,
             "underline_pipeline",
@@ -1983,20 +2034,23 @@ impl DirectXRenderPipelines {
             16,
             create_blend_state(device)?,
         )?;
+        let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
 
         Ok(Self {
             backdrop_pipeline,
             backdrop_punch,
             gaussian_pipeline,
-            kawase_down_pipeline,
-            kawase_up_pipeline,
+            pyramid_down_pipeline,
+            pyramid_up_pipeline,
             blit_pipeline,
             composite_pipeline,
             mask_pipeline,
             shadow_pipeline,
             quad_pipeline,
-            path_rasterization_pipeline,
-            path_sprite_pipeline,
+            opaque_quad_pipeline,
+            path_tile_pipeline,
+            path_curves,
+            path_paints,
             underline_pipeline,
             mono_sprites,
             subpixel_sprites,
@@ -2010,7 +2064,7 @@ impl DirectXRenderPipelines {
 impl DirectComposition {
     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
-        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, true) }?;
+        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
 
         Ok(Self {
@@ -2055,7 +2109,8 @@ struct GlobalParams {
     grayscale_enhanced_contrast: f32,
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
-    _pad: [u32; 3],
+    depth_scale: f32,
+    _pad: [u32; 2],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2065,16 +2120,11 @@ struct BatchParams {
     _padding: [u32; 3],
 }
 
-const _: () = assert!(std::mem::size_of::<BatchParams>() == 16);
-
-struct PipelineState<T> {
+struct StructuredBuffer<T> {
     label: &'static str,
-    vertex: ID3D11VertexShader,
-    fragment: ID3D11PixelShader,
     buffer: ID3D11Buffer,
-    buffer_size: usize,
+    capacity: usize,
     view: Option<ID3D11ShaderResourceView>,
-    blend_state: ID3D11BlendState,
     _marker: std::marker::PhantomData<T>,
 }
 
@@ -2102,6 +2152,65 @@ impl Shading {
     }
 }
 
+impl<T> StructuredBuffer<T> {
+    fn new(device: &ID3D11Device, label: &'static str, capacity: usize) -> Result<Self> {
+        let buffer = create_buffer(device, std::mem::size_of::<T>(), capacity)?;
+        let view = create_buffer_view(device, &buffer)?;
+        Ok(StructuredBuffer {
+            label,
+            buffer,
+            capacity,
+            view,
+            _marker: std::marker::PhantomData,
+        })
+    }
+
+    fn write(
+        &mut self,
+        device: &ID3D11Device,
+        device_context: &ID3D11DeviceContext,
+        data: &[T],
+    ) -> Result<()> {
+        self.ensure_capacity(device, data.len())?;
+        update_buffer(device_context, &self.buffer, data)
+    }
+
+    fn ensure_capacity(&mut self, device: &ID3D11Device, len: usize) -> Result<()> {
+        if self.capacity < len {
+            let element_size = std::mem::size_of::<T>().max(1);
+            let required_size = len.checked_mul(element_size);
+            anyhow::ensure!(
+                required_size.is_some_and(|size| size <= MAX_INSTANCE_BUFFER_SIZE),
+                "{} buffer needs {len} elements of {element_size} bytes, above the maximum of {MAX_INSTANCE_BUFFER_SIZE} bytes",
+                self.label
+            );
+            let new_capacity = len
+                .next_power_of_two()
+                .min(MAX_INSTANCE_BUFFER_SIZE / element_size);
+            log::debug!(
+                "Updating {} buffer size from {} to {}",
+                self.label,
+                self.capacity,
+                new_capacity
+            );
+            let buffer = create_buffer(device, std::mem::size_of::<T>(), new_capacity)?;
+            let view = create_buffer_view(device, &buffer)?;
+            self.buffer = buffer;
+            self.view = view;
+            self.capacity = new_capacity;
+        }
+        Ok(())
+    }
+}
+
+struct PipelineState<T> {
+    vertex: ID3D11VertexShader,
+    fragment: ID3D11PixelShader,
+    instances: StructuredBuffer<T>,
+    blend_state: ID3D11BlendState,
+    depth_stencil_state: ID3D11DepthStencilState,
+}
+
 impl<T> PipelineState<T> {
     fn new(
         device: &ID3D11Device,
@@ -2118,18 +2227,13 @@ impl<T> PipelineState<T> {
             let raw_shader = RawShaderBytes::new(shader_module, ShaderTarget::Fragment)?;
             create_fragment_shader(device, raw_shader.as_bytes())?
         };
-        let buffer = create_buffer(device, std::mem::size_of::<T>(), buffer_size)?;
-        let view = create_buffer_view(device, &buffer)?;
 
         Ok(PipelineState {
-            label,
             vertex,
             fragment,
-            buffer,
-            buffer_size,
-            view,
+            instances: StructuredBuffer::new(device, label, buffer_size)?,
             blend_state,
-            _marker: std::marker::PhantomData,
+            depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ZERO)?,
         })
     }
 
@@ -2139,77 +2243,7 @@ impl<T> PipelineState<T> {
         device_context: &ID3D11DeviceContext,
         data: &[T],
     ) -> Result<()> {
-        if self.buffer_size < data.len() {
-            let element_size = std::mem::size_of::<T>();
-            let required_size = std::mem::size_of_val(data);
-            anyhow::ensure!(
-                required_size <= MAX_INSTANCE_BUFFER_SIZE,
-                "{} buffer needs {required_size} bytes, above the maximum of {MAX_INSTANCE_BUFFER_SIZE}",
-                self.label
-            );
-            let new_buffer_size = data
-                .len()
-                .next_power_of_two()
-                .min(MAX_INSTANCE_BUFFER_SIZE / element_size);
-            log::debug!(
-                "Updating {} buffer size from {} to {}",
-                self.label,
-                self.buffer_size,
-                new_buffer_size
-            );
-            let buffer = create_buffer(device, std::mem::size_of::<T>(), new_buffer_size)?;
-            let view = create_buffer_view(device, &buffer)?;
-            self.buffer = buffer;
-            self.view = view;
-            self.buffer_size = new_buffer_size;
-        }
-        update_buffer(device_context, &self.buffer, data)
-    }
-
-    fn draw(
-        &self,
-        device_context: &ID3D11DeviceContext,
-        topology: D3D_PRIMITIVE_TOPOLOGY,
-        vertex_count: u32,
-        instance_count: u32,
-    ) -> Result<()> {
-        set_pipeline_state(
-            device_context,
-            slice::from_ref(&self.view),
-            topology,
-            &self.vertex,
-            &self.fragment,
-            &self.blend_state,
-        );
-        unsafe {
-            device_context.DrawInstanced(vertex_count, instance_count, 0, 0);
-        }
-        Ok(())
-    }
-
-    fn draw_with_texture(
-        &self,
-        device_context: &ID3D11DeviceContext,
-        texture: &[Option<ID3D11ShaderResourceView>],
-        sampler: &[Option<ID3D11SamplerState>],
-        instance_count: u32,
-    ) -> Result<()> {
-        set_pipeline_state(
-            device_context,
-            slice::from_ref(&self.view),
-            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-            &self.vertex,
-            &self.fragment,
-            &self.blend_state,
-        );
-        unsafe {
-            device_context.PSSetSamplers(0, Some(sampler));
-            device_context.VSSetShaderResources(0, Some(texture));
-            device_context.PSSetShaderResources(0, Some(texture));
-
-            device_context.DrawInstanced(4, instance_count, 0, 0);
-        }
-        Ok(())
+        self.instances.write(device, device_context, data)
     }
 
     fn draw_range(
@@ -2219,19 +2253,16 @@ impl<T> PipelineState<T> {
         first_instance: u32,
         instance_count: u32,
     ) -> Result<()> {
-        anyhow::ensure!(
-            first_instance as usize + instance_count as usize <= self.buffer_size,
-            "DirectX instance range exceeds the {} buffer",
-            self.label
-        );
+        self.ensure_range(first_instance, instance_count)?;
         update_batch_start(device_context, batch_params_buffer, first_instance)?;
         set_pipeline_state(
             device_context,
-            slice::from_ref(&self.view),
+            slice::from_ref(&self.instances.view),
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             &self.vertex,
             &self.fragment,
             &self.blend_state,
+            &self.depth_stencil_state,
         );
         unsafe {
             device_context.DrawInstanced(4, instance_count, 0, 0);
@@ -2252,11 +2283,7 @@ impl<T> PipelineState<T> {
         first_instance: u32,
         instance_count: u32,
     ) -> Result<()> {
-        anyhow::ensure!(
-            first_instance as usize + instance_count as usize <= self.buffer_size,
-            "DirectX instance range exceeds the {} buffer",
-            self.label
-        );
+        self.ensure_range(first_instance, instance_count)?;
         let (fragment, blend_state) = match shading {
             Some(shading) => (&shading.fragment, &shading.blend_state),
             None => (&self.fragment, &self.blend_state),
@@ -2264,11 +2291,12 @@ impl<T> PipelineState<T> {
         update_batch_start(device_context, batch_params_buffer, first_instance)?;
         set_pipeline_state(
             device_context,
-            slice::from_ref(&self.view),
+            slice::from_ref(&self.instances.view),
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             &self.vertex,
             fragment,
             blend_state,
+            &self.depth_stencil_state,
         );
         unsafe {
             device_context.PSSetSamplers(0, Some(sampler));
@@ -2276,6 +2304,15 @@ impl<T> PipelineState<T> {
             device_context.PSSetShaderResources(0, Some(texture));
             device_context.DrawInstanced(4, instance_count, 0, 0);
         }
+        Ok(())
+    }
+
+    fn ensure_range(&self, first_instance: u32, instance_count: u32) -> Result<()> {
+        anyhow::ensure!(
+            first_instance as usize + instance_count as usize <= self.instances.capacity,
+            "DirectX instance range exceeds the {} buffer",
+            self.instances.label
+        );
         Ok(())
     }
 }
@@ -2440,6 +2477,63 @@ impl CustomShaders {
     }
 }
 
+/// Draws opaque rectangles ahead of everything else, writing depth so that
+/// later passes skip the pixels they cover.
+struct OpaqueQuadPipeline {
+    vertex: ID3D11VertexShader,
+    fragment: ID3D11PixelShader,
+    blend_state: ID3D11BlendState,
+    depth_stencil_state: ID3D11DepthStencilState,
+}
+
+impl OpaqueQuadPipeline {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        let vertex = {
+            let raw_shader = RawShaderBytes::new(ShaderModule::OpaqueQuad, ShaderTarget::Vertex)?;
+            create_vertex_shader(device, raw_shader.as_bytes())?
+        };
+        let fragment = {
+            let raw_shader = RawShaderBytes::new(ShaderModule::OpaqueQuad, ShaderTarget::Fragment)?;
+            create_fragment_shader(device, raw_shader.as_bytes())?
+        };
+        Ok(OpaqueQuadPipeline {
+            vertex,
+            fragment,
+            blend_state: create_opaque_blend_state(device)?,
+            depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ALL)?,
+        })
+    }
+
+    /// Draws every quad, last first. The vertex shader drops all but opaque
+    /// rectangles.
+    fn draw(
+        &self,
+        device_context: &ID3D11DeviceContext,
+        quad_pipeline: &PipelineState<Quad>,
+        batch_params_buffer: &ID3D11Buffer,
+        quad_count: u32,
+    ) -> Result<()> {
+        if quad_count == 0 {
+            return Ok(());
+        }
+        quad_pipeline.ensure_range(0, quad_count)?;
+        // Drawing front to back lets the depth test skip pixels that a later
+        // quad already covers.
+        update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
+        set_pipeline_state(
+            device_context,
+            slice::from_ref(&quad_pipeline.instances.view),
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+            &self.vertex,
+            &self.fragment,
+            &self.blend_state,
+            &self.depth_stencil_state,
+        );
+        unsafe { device_context.DrawInstanced(4, quad_count, 0, 0) };
+        Ok(())
+    }
+}
+
 /// Translates a custom shader to HLSL and compiles both of its stages for shader model 5.0,
 /// which needs a device of feature level 11 or above.
 fn compile_custom_pipeline(device: &ID3D11Device, shader: ShaderId) -> Result<CustomPipeline> {
@@ -2504,21 +2598,6 @@ fn compile_hlsl(
 
 fn blob_bytes(blob: &windows::Win32::Graphics::Direct3D::ID3DBlob) -> &[u8] {
     unsafe { slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) }
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct PathRasterizationSprite {
-    xy_position: Point<ScaledPixels>,
-    st_position: Point<f32>,
-    color: Background,
-    bounds: Bounds<ScaledPixels>,
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct PathSprite {
-    bounds: Bounds<ScaledPixels>,
 }
 
 impl Drop for DirectXRenderer {
@@ -2601,19 +2680,28 @@ fn create_resources(
 ) -> Result<(
     ID3D11Texture2D,
     Option<ID3D11RenderTargetView>,
+    Option<ID3D11Texture2D>,
+    Option<ID3D11DepthStencilView>,
     D3D11_VIEWPORT,
 )> {
     let (render_target, render_target_view) =
         create_render_target_and_its_view(swap_chain, &devices.device)?;
-    let viewport = D3D11_VIEWPORT {
-        TopLeftX: 0.0,
-        TopLeftY: 0.0,
-        Width: width as f32,
-        Height: height as f32,
-        MinDepth: 0.0,
-        MaxDepth: 1.0,
+    let (depth_stencil_texture, depth_stencil_view) = match DEPTH_PREPASS {
+        true => {
+            let (texture, view) =
+                create_depth_stencil_texture_and_view(&devices.device, width, height)?;
+            (Some(texture), view)
+        }
+        false => (None, None),
     };
-    Ok((render_target, render_target_view, viewport))
+    let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
+    Ok((
+        render_target,
+        render_target_view,
+        depth_stencil_texture,
+        depth_stencil_view,
+        viewport,
+    ))
 }
 
 #[inline]
@@ -2628,11 +2716,25 @@ fn create_render_target_and_its_view(
 }
 
 #[inline]
-fn create_path_intermediate_texture(
+fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -> D3D11_VIEWPORT {
+    let viewport = [D3D11_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: width,
+        Height: height,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    }];
+    unsafe { device_context.RSSetViewports(Some(&viewport)) };
+    viewport[0]
+}
+
+#[inline]
+fn create_depth_stencil_texture_and_view(
     device: &ID3D11Device,
     width: u32,
     height: u32,
-) -> Result<(ID3D11Texture2D, Option<ID3D11ShaderResourceView>)> {
+) -> Result<(ID3D11Texture2D, Option<ID3D11DepthStencilView>)> {
     let texture = unsafe {
         let mut output = None;
         let desc = D3D11_TEXTURE2D_DESC {
@@ -2640,55 +2742,22 @@ fn create_path_intermediate_texture(
             Height: height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: RENDER_TARGET_FORMAT,
+            Format: DXGI_FORMAT_D32_FLOAT,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            BindFlags: D3D11_BIND_DEPTH_STENCIL.0 as u32,
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
         device.CreateTexture2D(&desc, None, Some(&mut output))?;
         output.unwrap()
     };
-
-    let mut shader_resource_view = None;
-    unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut shader_resource_view))? };
-
-    Ok((texture, Some(shader_resource_view.unwrap())))
-}
-
-#[inline]
-fn create_path_intermediate_msaa_texture_and_view(
-    device: &ID3D11Device,
-    width: u32,
-    height: u32,
-) -> Result<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)> {
-    let msaa_texture = unsafe {
-        let mut output = None;
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: RENDER_TARGET_FORMAT,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: PATH_MULTISAMPLE_COUNT,
-                Quality: D3D11_STANDARD_MULTISAMPLE_PATTERN.0 as u32,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        device.CreateTexture2D(&desc, None, Some(&mut output))?;
-        output.unwrap()
-    };
-    let mut msaa_view = None;
-    unsafe { device.CreateRenderTargetView(&msaa_texture, None, Some(&mut msaa_view))? };
-    Ok((msaa_texture, Some(msaa_view.unwrap())))
+    let mut view = None;
+    unsafe { device.CreateDepthStencilView(&texture, None, Some(&mut view))? };
+    Ok((texture, view))
 }
 
 #[inline]
@@ -2848,6 +2917,52 @@ fn create_render_texture(device: &ID3D11Device, width: u32, height: u32) -> Resu
 }
 
 #[inline]
+fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = false.into();
+    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlend = D3D11_BLEND_ZERO;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    unsafe {
+        let mut state = None;
+        device.CreateBlendState(&desc, Some(&mut state))?;
+        Ok(state.unwrap())
+    }
+}
+
+#[inline]
+fn create_depth_stencil_state(
+    device: &ID3D11Device,
+    write_mask: D3D11_DEPTH_WRITE_MASK,
+) -> Result<ID3D11DepthStencilState> {
+    let stencil_op = D3D11_DEPTH_STENCILOP_DESC {
+        StencilFailOp: D3D11_STENCIL_OP_KEEP,
+        StencilDepthFailOp: D3D11_STENCIL_OP_KEEP,
+        StencilPassOp: D3D11_STENCIL_OP_KEEP,
+        StencilFunc: D3D11_COMPARISON_ALWAYS,
+    };
+    let desc = D3D11_DEPTH_STENCIL_DESC {
+        DepthEnable: DEPTH_PREPASS.into(),
+        DepthWriteMask: write_mask,
+        DepthFunc: D3D11_COMPARISON_GREATER,
+        StencilEnable: false.into(),
+        StencilReadMask: D3D11_DEFAULT_STENCIL_READ_MASK as u8,
+        StencilWriteMask: D3D11_DEFAULT_STENCIL_WRITE_MASK as u8,
+        FrontFace: stencil_op,
+        BackFace: stencil_op,
+    };
+    unsafe {
+        let mut state = None;
+        device.CreateDepthStencilState(&desc, Some(&mut state))?;
+        Ok(state.unwrap())
+    }
+}
+
+#[inline]
 fn create_blend_state_for_subpixel_rendering(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
     desc.RenderTarget[0].BlendEnable = true.into();
@@ -2861,46 +2976,6 @@ fn create_blend_state_for_subpixel_rendering(device: &ID3D11Device) -> Result<ID
     desc.RenderTarget[0].RenderTargetWriteMask =
         D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8 & !D3D11_COLOR_WRITE_ENABLE_ALPHA.0 as u8;
 
-    unsafe {
-        let mut state = None;
-        device.CreateBlendState(&desc, Some(&mut state))?;
-        Ok(state.unwrap())
-    }
-}
-
-#[inline]
-fn create_blend_state_for_path_rasterization(device: &ID3D11Device) -> Result<ID3D11BlendState> {
-    // If the feature level is set to greater than D3D_FEATURE_LEVEL_9_3, the display
-    // device performs the blend in linear space, which is ideal.
-    let mut desc = D3D11_BLEND_DESC::default();
-    desc.RenderTarget[0].BlendEnable = true.into();
-    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
-    unsafe {
-        let mut state = None;
-        device.CreateBlendState(&desc, Some(&mut state))?;
-        Ok(state.unwrap())
-    }
-}
-
-#[inline]
-fn create_blend_state_for_path_sprite(device: &ID3D11Device) -> Result<ID3D11BlendState> {
-    // If the feature level is set to greater than D3D_FEATURE_LEVEL_9_3, the display
-    // device performs the blend in linear space, which is ideal.
-    let mut desc = D3D11_BLEND_DESC::default();
-    desc.RenderTarget[0].BlendEnable = true.into();
-    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
     unsafe {
         let mut state = None;
         device.CreateBlendState(&desc, Some(&mut state))?;
@@ -2948,13 +3023,18 @@ fn create_buffer(
     element_size: usize,
     buffer_size: usize,
 ) -> Result<ID3D11Buffer> {
+    let byte_width = element_size
+        .checked_mul(buffer_size)
+        .and_then(|size| u32::try_from(size).ok())
+        .context("structured buffer size overflows u32")?;
     let desc = D3D11_BUFFER_DESC {
-        ByteWidth: (element_size * buffer_size) as u32,
+        ByteWidth: byte_width,
         Usage: D3D11_USAGE_DYNAMIC,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
         CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
         MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
-        StructureByteStride: element_size as u32,
+        StructureByteStride: u32::try_from(element_size)
+            .context("structured buffer stride overflows u32")?,
     };
     let mut buffer = None;
     unsafe { device.CreateBuffer(&desc, None, Some(&mut buffer)) }?;
@@ -3046,6 +3126,7 @@ fn set_pipeline_state(
     vertex_shader: &ID3D11VertexShader,
     fragment_shader: &ID3D11PixelShader,
     blend_state: &ID3D11BlendState,
+    depth_stencil_state: &ID3D11DepthStencilState,
 ) {
     unsafe {
         device_context.VSSetShaderResources(1, Some(buffer_view));
@@ -3054,6 +3135,7 @@ fn set_pipeline_state(
         device_context.VSSetShader(vertex_shader, None);
         device_context.PSSetShader(fragment_shader, None);
         device_context.OMSetBlendState(blend_state, None, 0xFFFFFFFF);
+        device_context.OMSetDepthStencilState(depth_stencil_state, 0);
     }
 }
 
@@ -3086,22 +3168,21 @@ pub(crate) mod shader_resources {
         /// Fragment only. `vertex_source` sends it to `Backdrop` for a vertex stage.
         BackdropPunch,
         Gaussian,
-        KawaseDown,
-        /// Fragment only. `vertex_source` sends it to `KawaseDown` for a vertex stage.
-        KawaseUp,
+        PyramidDown,
+        /// Fragment only. `vertex_source` sends it to `PyramidDown` for a vertex stage.
+        PyramidUp,
         Blit,
         Mask,
         Quad,
+        OpaqueQuad,
         Shadow,
         Underline,
-        PathRasterization,
-        PathSprite,
+        PathTile,
         MonochromeSprite,
         SubpixelSprite,
         /// Fragment only. `vertex_source` sends it to `SubpixelSprite` for a vertex stage.
         SubpixelSpriteLayered,
         PolychromeSprite,
-        EmojiRasterization,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -3123,7 +3204,7 @@ pub(crate) mod shader_resources {
         fn vertex_source(self) -> ShaderModule {
             match self {
                 ShaderModule::BackdropPunch => ShaderModule::Backdrop,
-                ShaderModule::KawaseUp => ShaderModule::KawaseDown,
+                ShaderModule::PyramidUp => ShaderModule::PyramidDown,
                 ShaderModule::SubpixelSpriteLayered => ShaderModule::SubpixelSprite,
                 module => module,
             }
@@ -3172,13 +3253,13 @@ pub(crate) mod shader_resources {
                     ShaderTarget::Vertex => GAUSSIAN_VERTEX_BYTES,
                     ShaderTarget::Fragment => GAUSSIAN_FRAGMENT_BYTES,
                 },
-                ShaderModule::KawaseDown => match target {
-                    ShaderTarget::Vertex => KAWASE_DOWN_VERTEX_BYTES,
-                    ShaderTarget::Fragment => KAWASE_DOWN_FRAGMENT_BYTES,
+                ShaderModule::PyramidDown => match target {
+                    ShaderTarget::Vertex => PYRAMID_DOWN_VERTEX_BYTES,
+                    ShaderTarget::Fragment => PYRAMID_DOWN_FRAGMENT_BYTES,
                 },
-                ShaderModule::KawaseUp => match target {
-                    ShaderTarget::Vertex => KAWASE_DOWN_VERTEX_BYTES,
-                    ShaderTarget::Fragment => KAWASE_UP_FRAGMENT_BYTES,
+                ShaderModule::PyramidUp => match target {
+                    ShaderTarget::Vertex => PYRAMID_DOWN_VERTEX_BYTES,
+                    ShaderTarget::Fragment => PYRAMID_UP_FRAGMENT_BYTES,
                 },
                 ShaderModule::Blit => match target {
                     ShaderTarget::Vertex => BLIT_VERTEX_BYTES,
@@ -3192,6 +3273,10 @@ pub(crate) mod shader_resources {
                     ShaderTarget::Vertex => QUAD_VERTEX_BYTES,
                     ShaderTarget::Fragment => QUAD_FRAGMENT_BYTES,
                 },
+                ShaderModule::OpaqueQuad => match target {
+                    ShaderTarget::Vertex => OPAQUE_QUAD_VERTEX_BYTES,
+                    ShaderTarget::Fragment => OPAQUE_QUAD_FRAGMENT_BYTES,
+                },
                 ShaderModule::Shadow => match target {
                     ShaderTarget::Vertex => SHADOW_VERTEX_BYTES,
                     ShaderTarget::Fragment => SHADOW_FRAGMENT_BYTES,
@@ -3200,13 +3285,9 @@ pub(crate) mod shader_resources {
                     ShaderTarget::Vertex => UNDERLINE_VERTEX_BYTES,
                     ShaderTarget::Fragment => UNDERLINE_FRAGMENT_BYTES,
                 },
-                ShaderModule::PathRasterization => match target {
-                    ShaderTarget::Vertex => PATH_RASTERIZATION_VERTEX_BYTES,
-                    ShaderTarget::Fragment => PATH_RASTERIZATION_FRAGMENT_BYTES,
-                },
-                ShaderModule::PathSprite => match target {
-                    ShaderTarget::Vertex => PATH_SPRITE_VERTEX_BYTES,
-                    ShaderTarget::Fragment => PATH_SPRITE_FRAGMENT_BYTES,
+                ShaderModule::PathTile => match target {
+                    ShaderTarget::Vertex => PATH_TILE_VERTEX_BYTES,
+                    ShaderTarget::Fragment => PATH_TILE_FRAGMENT_BYTES,
                 },
                 ShaderModule::MonochromeSprite => match target {
                     ShaderTarget::Vertex => MONOCHROME_SPRITE_VERTEX_BYTES,
@@ -3224,10 +3305,6 @@ pub(crate) mod shader_resources {
                     ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
                     ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
                 },
-                ShaderModule::EmojiRasterization => match target {
-                    ShaderTarget::Vertex => EMOJI_RASTERIZATION_VERTEX_BYTES,
-                    ShaderTarget::Fragment => EMOJI_RASTERIZATION_FRAGMENT_BYTES,
-                },
             };
             Self { inner: bytes }
         }
@@ -3238,12 +3315,6 @@ pub(crate) mod shader_resources {
         unsafe {
             use windows::Win32::Graphics::{
                 Direct3D::ID3DInclude, Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
-            };
-
-            let shader_name = if matches!(entry, ShaderModule::EmojiRasterization) {
-                "color_text_raster.hlsl"
-            } else {
-                "shaders.hlsl"
             };
 
             let entry = format!(
@@ -3262,7 +3333,7 @@ pub(crate) mod shader_resources {
             let mut compile_blob = None;
             let mut error_blob = None;
             let shader_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join(&format!("src/{}", shader_name))
+                .join("src/shaders.hlsl")
                 .canonicalize()?;
 
             let entry_point = PCSTR::from_raw(entry.as_ptr());
@@ -3309,208 +3380,23 @@ pub(crate) mod shader_resources {
                 ShaderModule::Backdrop => "backdrop",
                 ShaderModule::BackdropPunch => "backdrop_punch",
                 ShaderModule::Gaussian => "gaussian",
-                ShaderModule::KawaseDown => "kawase_down",
-                ShaderModule::KawaseUp => "kawase_up",
+                ShaderModule::PyramidDown => "pyramid_down",
+                ShaderModule::PyramidUp => "pyramid_up",
                 ShaderModule::Blit => "blit",
                 ShaderModule::Mask => "mask",
                 ShaderModule::Quad => "quad",
+                ShaderModule::OpaqueQuad => "opaque_quad",
                 ShaderModule::Shadow => "shadow",
                 ShaderModule::Underline => "underline",
-                ShaderModule::PathRasterization => "path_rasterization",
-                ShaderModule::PathSprite => "path_sprite",
+                ShaderModule::PathTile => "path_tile",
                 ShaderModule::MonochromeSprite => "monochrome_sprite",
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::SubpixelSpriteLayered => "subpixel_sprite_layered",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
-                ShaderModule::EmojiRasterization => "emoji_rasterization",
             }
         }
     }
 }
-
-mod nvidia {
-    use std::{
-        ffi::CStr,
-        os::raw::{c_char, c_int, c_uint},
-    };
-
-    use anyhow::Result;
-    use windows::{Win32::System::LibraryLoader::GetProcAddress, core::s};
-
-    use crate::with_dll_library;
-
-    // https://github.com/NVIDIA/nvapi/blob/7cb76fce2f52de818b3da497af646af1ec16ce27/nvapi_lite_common.h#L180
-    const NVAPI_SHORT_STRING_MAX: usize = 64;
-
-    // https://github.com/NVIDIA/nvapi/blob/7cb76fce2f52de818b3da497af646af1ec16ce27/nvapi_lite_common.h#L235
-    #[allow(non_camel_case_types)]
-    type NvAPI_ShortString = [c_char; NVAPI_SHORT_STRING_MAX];
-
-    // https://github.com/NVIDIA/nvapi/blob/7cb76fce2f52de818b3da497af646af1ec16ce27/nvapi_lite_common.h#L447
-    #[allow(non_camel_case_types)]
-    type NvAPI_SYS_GetDriverAndBranchVersion_t = unsafe extern "C" fn(
-        driver_version: *mut c_uint,
-        build_branch_string: *mut NvAPI_ShortString,
-    ) -> c_int;
-
-    pub(super) fn get_driver_version() -> Result<String> {
-        #[cfg(target_pointer_width = "64")]
-        let nvidia_dll_name = s!("nvapi64.dll");
-        #[cfg(target_pointer_width = "32")]
-        let nvidia_dll_name = s!("nvapi.dll");
-
-        with_dll_library(nvidia_dll_name, |nvidia_dll| unsafe {
-            let nvapi_query_addr = GetProcAddress(nvidia_dll, s!("nvapi_QueryInterface"))
-                .ok_or_else(|| anyhow::anyhow!("Failed to get nvapi_QueryInterface address"))?;
-            let nvapi_query: extern "C" fn(u32) -> *mut () = std::mem::transmute(nvapi_query_addr);
-
-            // https://github.com/NVIDIA/nvapi/blob/7cb76fce2f52de818b3da497af646af1ec16ce27/nvapi_interface.h#L41
-            let nvapi_get_driver_version_ptr = nvapi_query(0x2926aaad);
-            if nvapi_get_driver_version_ptr.is_null() {
-                anyhow::bail!("Failed to get NVIDIA driver version function pointer");
-            }
-            let nvapi_get_driver_version: NvAPI_SYS_GetDriverAndBranchVersion_t =
-                std::mem::transmute(nvapi_get_driver_version_ptr);
-
-            let mut driver_version: c_uint = 0;
-            let mut build_branch_string: NvAPI_ShortString = [0; NVAPI_SHORT_STRING_MAX];
-            let result = nvapi_get_driver_version(
-                &mut driver_version as *mut c_uint,
-                &mut build_branch_string as *mut NvAPI_ShortString,
-            );
-
-            if result != 0 {
-                anyhow::bail!(
-                    "Failed to get NVIDIA driver version, error code: {}",
-                    result
-                );
-            }
-            let major = driver_version / 100;
-            let minor = driver_version % 100;
-            let branch_string = CStr::from_ptr(build_branch_string.as_ptr());
-            Ok(format!(
-                "{}.{} {}",
-                major,
-                minor,
-                branch_string.to_string_lossy()
-            ))
-        })
-    }
-}
-
-mod amd {
-    use std::os::raw::{c_char, c_int, c_void};
-
-    use anyhow::Result;
-    use windows::{Win32::System::LibraryLoader::GetProcAddress, core::s};
-
-    use crate::with_dll_library;
-
-    // https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/blob/5d8812d703d0335741b6f7ffc37838eeb8b967f7/ags_lib/inc/amd_ags.h#L145
-    const AGS_CURRENT_VERSION: i32 = (6 << 22) | (3 << 12);
-
-    // https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/blob/5d8812d703d0335741b6f7ffc37838eeb8b967f7/ags_lib/inc/amd_ags.h#L204
-    // This is an opaque type, using struct to represent it properly for FFI
-    #[repr(C)]
-    struct AGSContext {
-        _private: [u8; 0],
-    }
-
-    #[repr(C)]
-    pub struct AGSGPUInfo {
-        pub driver_version: *const c_char,
-        pub radeon_software_version: *const c_char,
-        pub num_devices: c_int,
-        pub devices: *mut c_void,
-    }
-
-    // https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/blob/5d8812d703d0335741b6f7ffc37838eeb8b967f7/ags_lib/inc/amd_ags.h#L429
-    #[allow(non_camel_case_types)]
-    type agsInitialize_t = unsafe extern "C" fn(
-        version: c_int,
-        config: *const c_void,
-        context: *mut *mut AGSContext,
-        gpu_info: *mut AGSGPUInfo,
-    ) -> c_int;
-
-    // https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/blob/5d8812d703d0335741b6f7ffc37838eeb8b967f7/ags_lib/inc/amd_ags.h#L436
-    #[allow(non_camel_case_types)]
-    type agsDeInitialize_t = unsafe extern "C" fn(context: *mut AGSContext) -> c_int;
-
-    pub(super) fn get_driver_version() -> Result<String> {
-        #[cfg(target_pointer_width = "64")]
-        let amd_dll_name = s!("amd_ags_x64.dll");
-        #[cfg(target_pointer_width = "32")]
-        let amd_dll_name = s!("amd_ags_x86.dll");
-
-        with_dll_library(amd_dll_name, |amd_dll| unsafe {
-            let ags_initialize_addr = GetProcAddress(amd_dll, s!("agsInitialize"))
-                .ok_or_else(|| anyhow::anyhow!("Failed to get agsInitialize address"))?;
-            let ags_deinitialize_addr = GetProcAddress(amd_dll, s!("agsDeInitialize"))
-                .ok_or_else(|| anyhow::anyhow!("Failed to get agsDeInitialize address"))?;
-
-            let ags_initialize: agsInitialize_t = std::mem::transmute(ags_initialize_addr);
-            let ags_deinitialize: agsDeInitialize_t = std::mem::transmute(ags_deinitialize_addr);
-
-            let mut context: *mut AGSContext = std::ptr::null_mut();
-            let mut gpu_info: AGSGPUInfo = AGSGPUInfo {
-                driver_version: std::ptr::null(),
-                radeon_software_version: std::ptr::null(),
-                num_devices: 0,
-                devices: std::ptr::null_mut(),
-            };
-
-            let result = ags_initialize(
-                AGS_CURRENT_VERSION,
-                std::ptr::null(),
-                &mut context,
-                &mut gpu_info,
-            );
-            if result != 0 {
-                anyhow::bail!("Failed to initialize AMD AGS, error code: {}", result);
-            }
-
-            // Vulkan actually returns this as the driver version
-            let software_version = if !gpu_info.radeon_software_version.is_null() {
-                std::ffi::CStr::from_ptr(gpu_info.radeon_software_version)
-                    .to_string_lossy()
-                    .into_owned()
-            } else {
-                "Unknown Radeon Software Version".to_string()
-            };
-
-            let driver_version = if !gpu_info.driver_version.is_null() {
-                std::ffi::CStr::from_ptr(gpu_info.driver_version)
-                    .to_string_lossy()
-                    .into_owned()
-            } else {
-                "Unknown Radeon Driver Version".to_string()
-            };
-
-            ags_deinitialize(context);
-            Ok(format!("{} ({})", software_version, driver_version))
-        })
-    }
-}
-
-mod dxgi {
-    use windows::{
-        Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIDevice},
-        core::Interface,
-    };
-
-    pub(super) fn get_driver_version(adapter: &IDXGIAdapter1) -> anyhow::Result<String> {
-        let number = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID as _) }?;
-        Ok(format!(
-            "{}.{}.{}.{}",
-            number >> 48,
-            (number >> 32) & 0xFFFF,
-            (number >> 16) & 0xFFFF,
-            number & 0xFFFF
-        ))
-    }
-}
-
 /// A linear sampler that treats coordinates outside a texture with `address`.
 fn create_sampler(
     device: &ID3D11Device,
@@ -3533,30 +3419,30 @@ fn create_sampler(
     Ok(output)
 }
 
-/// The size in texels of a target `shrink` times smaller than the frame. Blur levels are made at
-/// exactly this size, so every pass draws over the whole texture and no row or column is left
-/// unwritten at the frame's edge.
+/// The size in texels of a target `shrink` times smaller than the frame, rounded up so the level
+/// covers the whole frame. Blur levels are made at exactly this size, so every pass draws over
+/// the whole texture and no row or column is left unwritten at the frame's edge.
 fn level_size(viewport: &D3D11_VIEWPORT, shrink: u32) -> (u32, u32) {
     (
-        viewport.Width as u32 / shrink,
-        viewport.Height as u32 / shrink,
+        (viewport.Width as u32).div_ceil(shrink),
+        (viewport.Height as u32).div_ceil(shrink),
     )
 }
 
 #[cfg(test)]
 #[path = "../../gpui/src/backdrop_test_fixture.rs"]
-mod backdrop_fixture;
+mod render_fixture;
 
 #[cfg(test)]
 #[::core::prelude::v1::test]
-fn nested_backdrops_sample_ancestor_layers() -> anyhow::Result<()> {
+fn render_fixture_cases() -> anyhow::Result<()> {
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::w;
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("STATIC"),
-            w!("backdrop regression"),
+            w!("render fixture"),
             WS_POPUP,
             0,
             0,
@@ -3571,18 +3457,12 @@ fn nested_backdrops_sample_ancestor_layers() -> anyhow::Result<()> {
     let result = (|| {
         let devices = DirectXDevices::new()?;
         let mut renderer = DirectXRenderer::new(hwnd, &devices, true)?;
-        renderer.resize(size(DevicePixels(64), DevicePixels(64)))?;
-        for blur in [3., 12.] {
-            for depth in [0, 1, 2] {
-                for inside in [false, true] {
-                    let scene = backdrop_fixture::scene(depth, blur, inside);
-                    let image =
-                        renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque)?;
-                    backdrop_fixture::check(&image);
-                }
-            }
-        }
-        Ok(())
+        // The DirectX renderer ignores `Scene::overscan`, so a backdrop at the right or bottom
+        // edge blurs only what lies inside the window.
+        render_fixture::run("", &["overscan"], |scene, size| {
+            renderer.resize(size)?;
+            renderer.render_to_image(scene, WindowBackgroundAppearance::Opaque)
+        })
     })();
     unsafe {
         DestroyWindow(hwnd)?;

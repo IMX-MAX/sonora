@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -571,7 +572,8 @@ fn place(
 
 /// Puts one part's rows, or its failure, onto the shelf. A part arriving in pages passes here
 /// once per page, so the rows already there stay and the new ones go behind them. A track the
-/// provider cannot play is left out, so the songs list and its count hold only what plays.
+/// provider cannot play is left out. Cached local files remain visible while their folder is
+/// unavailable, with playback disabled until it can be read again.
 fn extend(state: &mut LibraryState, landed: Landed) {
     if !matches!(state, LibraryState::Ready(_)) {
         *state = LibraryState::Ready(Ready::default());
@@ -588,11 +590,11 @@ fn extend(state: &mut LibraryState, landed: Landed) {
     } = ready;
     let part = landed.part();
     match landed {
-        Landed::Tracks(result) => tracks.extend(
-            take(part, result, problems)
-                .into_iter()
-                .filter(|track| track.playable),
-        ),
+        Landed::Tracks(result) => {
+            tracks.extend(take(part, result, problems).into_iter().filter(|track| {
+                track.playable || track.id.as_deref().is_some_and(music::is_local_id)
+            }))
+        }
         Landed::Playlists(result) => playlists.extend(take(part, result, problems)),
         Landed::Albums(result) => albums.extend(take(part, result, problems)),
         Landed::Artists(result) => artists.extend(take(part, result, problems)),
@@ -735,7 +737,7 @@ impl Library {
             finish_save(completion, false);
             return;
         };
-        if S::requests(self).contains_key(&id) {
+        if S::requests(self).contains_key(&id) || self.refuse_guest(Shelf::of(&id), cx) {
             finish_save(completion, false);
             return;
         }
@@ -998,10 +1000,12 @@ impl Savable for Track {
         library.set_saved(item, saved);
     }
 
-    /// Puts the track onto the shelf's own pages where the library is a set apart from the
-    /// favorites. Apple Music, the one such provider, adds a favorited song to the library
-    /// itself, so the Songs page lists it without a reload, at the end Apple will list it.
+    /// Announces the favorite and puts the track onto the shelf's own pages where the library
+    /// is a set apart from the favorites. Apple Music, the one such provider, adds a favorited
+    /// song to the library itself, so the Songs page lists it without a reload, at the end
+    /// Apple will list it.
     fn admit(library: &mut Library, track: Self, cx: &mut Context<Library>) {
+        cx.emit(LibraryEvent::TrackSaved);
         let Some(id) = track.id.clone() else {
             return;
         };
@@ -1064,6 +1068,22 @@ impl Savable for Album {
 
     fn hold(library: &mut Library, item: Self, saved: bool) {
         library.set_album_saved(item, saved);
+    }
+
+    /// Puts the album at the top of the shelf's Albums page where the library is a set apart
+    /// from the favorites, since Apple Music adds a favorited album to the library too.
+    fn admit(library: &mut Library, album: Self, cx: &mut Context<Library>) {
+        let shelf = Shelf::of(&album.id);
+        if !library.session.read(cx).shape_of(shelf).editable() {
+            return;
+        }
+        let Some(ready) = library.held_mut(shelf).ready_mut() else {
+            return;
+        };
+        if ready.albums.iter().any(|known| known.id == album.id) {
+            return;
+        }
+        ready.albums.insert(0, album);
     }
 
     async fn ask(client: Arc<dyn MusicApi>, id: String, saved: bool) -> anyhow::Result<()> {
@@ -1129,9 +1149,13 @@ pub enum LibraryEvent {
         track: String,
     },
     TracksHidden(Vec<String>),
+    /// The provider agreed to favorite a track the listener liked in Sonora.
+    TrackSaved,
     /// A playlist a failed change may have altered in part, or whose cover changed, so a page
     /// showing it loads it again.
     PlaylistChanged(String),
+    /// A remote playlist edit with the revision reported by its provider.
+    PlaylistChangedRemotely(String, Option<Vec<u8>>),
     /// The provider answered `open_smart_playlist`; the rules editor reads `smart_editing`.
     SmartPlaylistReady(String),
     /// A playlist's new order was written, so a page that put off loading it again can do it now.
@@ -1259,6 +1283,12 @@ impl LibraryState {
     }
 }
 
+/// The applied track membership and its provider revision.
+struct Membership {
+    tracks: HashSet<String>,
+    revision: Option<Vec<u8>>,
+}
+
 impl gpui::EventEmitter<LibraryEvent> for Library {}
 
 pub struct Library {
@@ -1269,6 +1299,8 @@ pub struct Library {
     /// Reads the streaming playlists again after one changed elsewhere, without the rest of
     /// the shelf.
     relisting: Option<Task<()>>,
+    // An empty map requests the full playlist list.
+    pending_relist: Option<HashMap<String, Option<Vec<u8>>>>,
     pin_targets_task: Option<Task<()>>,
     pin_task: Option<Task<()>>,
     pin_targets: Option<Vec<music::PinTarget>>,
@@ -1277,10 +1309,10 @@ pub struct Library {
     pending_artists: HashMap<String, Task<()>>,
     /// Tracks and albums on their way into or out of the provider's own library, by id.
     pending_library: HashMap<String, Task<()>>,
-    contents: HashMap<String, HashSet<String>>,
+    contents: HashMap<String, Membership>,
     hidden_local_tracks: HashSet<String>,
-    reading: HashMap<String, Task<()>>,
-    mosaics: HashMap<String, Task<()>>,
+    reading: HashMap<String, Rc<Task<()>>>,
+    mosaics: mosaic::Tasks,
     snapshots: Snapshots,
     priming: [Option<Task<()>>; 2],
     /// Whether each shelf is done reading the last run's snapshot, found or not.
@@ -1321,6 +1353,8 @@ impl Library {
                 this.smart_opening += 1;
                 this.smart_editing = None;
                 this.pin_task = None;
+                this.relisting = None;
+                this.pending_relist = None;
                 if !session.read(cx).authenticated() {
                     this.pin_targets_task = None;
                     this.pin_targets = None;
@@ -1329,7 +1363,6 @@ impl Library {
                     return;
                 }
                 this.playlist_task = None;
-                this.relisting = None;
                 this.forget_reorders(cx);
                 this.pending.clear();
                 this.pending_albums.clear();
@@ -1364,6 +1397,7 @@ impl Library {
                 this.mosaics.clear();
                 this.playlist_task = None;
                 this.relisting = None;
+                this.pending_relist = None;
                 this.forget_reorders(cx);
                 this.pending.clear();
                 this.pending_albums.clear();
@@ -1408,6 +1442,7 @@ impl Library {
             io,
             playlist_task: None,
             relisting: None,
+            pending_relist: None,
             pin_targets_task: None,
             pin_task: None,
             pin_targets: None,
@@ -1590,10 +1625,11 @@ impl Library {
         done: impl FnOnce(bool, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .pin_targets
-            .as_ref()
-            .is_some_and(|items| holds_pin(items, &uri) == pinned)
+        if pinned
+            && self
+                .pin_targets
+                .as_ref()
+                .is_some_and(|items| holds_pin(items, &uri))
         {
             return;
         }
@@ -1626,6 +1662,7 @@ impl Library {
                         this.pin_targets = items;
                         done(true, cx);
                     }
+                    Ok((music::PinOutcome::Accepted, _)) => done(true, cx),
                     Ok((music::PinOutcome::LimitReached, _)) => {
                         log::debug!(
                             "library: the provider's pin limit is reached, pinning locally"
@@ -1990,6 +2027,9 @@ impl Library {
             return;
         }
         let shelf = Shelf::of(&id);
+        if self.refuse_guest(shelf, cx) {
+            return;
+        }
         let Some(client) = self.session.read(cx).client_of(shelf) else {
             return;
         };
@@ -2129,18 +2169,60 @@ impl Library {
                 let tracks = addition.resolve(&client).await?;
                 let id = client.create_playlist(&name).await?;
                 client.add_tracks_to_playlist(&id, &tracks).await?;
-                let fetched = client.playlist(&id).await.map(|detail| detail.playlist);
-                Ok(fetched.unwrap_or_else(|error| {
-                    log::warn!("library: a new playlist is not readable yet: {error:#}");
-                    Playlist {
-                        id,
-                        name,
-                        owned: true,
-                        ..Default::default()
+                let (playlist, contents) = match client.playlist(&id).await {
+                    Ok(detail) => {
+                        let contents = if tracks.is_empty() {
+                            Some(HashSet::new())
+                        } else if detail.continuation.is_none()
+                            && detail.tracks.len() >= tracks.len()
+                        {
+                            Some(
+                                detail
+                                    .tracks
+                                    .into_iter()
+                                    .filter_map(|track| track.id)
+                                    .collect(),
+                            )
+                        } else {
+                            client.playlist_tracks(&id).await.ok().and_then(|listed| {
+                                (listed.len() >= tracks.len()).then(|| {
+                                    listed.into_iter().filter_map(|track| track.id).collect()
+                                })
+                            })
+                        };
+                        (detail.playlist, contents)
                     }
-                }))
+                    Err(error) => {
+                        log::warn!("library: a new playlist is not readable yet: {error:#}");
+                        let playlist = Playlist {
+                            id,
+                            name,
+                            owned: true,
+                            track_count: tracks.len() as u32,
+                            ..Default::default()
+                        };
+                        let contents = tracks.is_empty().then(HashSet::new);
+                        (playlist, contents)
+                    }
+                };
+                Ok((playlist, contents))
             },
-            Self::insert_playlist,
+            move |this, (playlist, contents), cx| {
+                let unread = contents.is_none();
+                if let Some(tracks) = contents {
+                    this.contents.insert(
+                        playlist.id.clone(),
+                        Membership {
+                            tracks,
+                            revision: None,
+                        },
+                    );
+                }
+                this.insert_playlist(playlist, cx);
+                if unread {
+                    this.read_playlists(shelf, cx);
+                }
+            },
             cx,
         );
     }
@@ -2153,6 +2235,9 @@ impl Library {
         let opening = self.smart_opening;
         let epoch = self.epochs[shelf.slot()];
         self.smart_editing = None;
+        if self.refuse_guest(shelf, cx) {
+            return;
+        }
         let Some(client) = self.session.read(cx).client_of(shelf) else {
             Toasts::show(Outcome::Failed, "toast-playlist-signed-out", cx);
             return;
@@ -2457,25 +2542,18 @@ impl Library {
                     })?),
                     None => None,
                 };
-                client.set_playlist_cover(&id, image.as_deref()).await?;
-                if let Some(name) = &name {
-                    client.rename_playlist(&id, name).await?;
-                }
-                let reported = match client.playlist(&id).await {
-                    Ok(detail) => detail.playlist.cover,
-                    Err(error) => {
-                        log::warn!("library: cannot read a playlist after its cover: {error:#}");
-                        None
-                    }
-                };
+                let reported = client
+                    .edit_playlist_appearance(&id, name.as_deref(), image.as_deref())
+                    .await?;
                 Ok(match picture {
                     Some(path) if reported.is_none() || reported == before => {
-                        Some(format!("file://{}", path.display()))
+                        (Some(format!("file://{}", path.display())), true)
                     }
-                    _ => reported,
+                    Some(_) => (reported, false),
+                    None => (reported, true),
                 })
             },
-            move |this, cover, cx| {
+            move |this, (cover, refresh), cx| {
                 let bare = cover.is_none();
                 this.amend_playlist(
                     &changed,
@@ -2490,7 +2568,9 @@ impl Library {
                 if bare {
                     this.build_mosaics(cx);
                 }
-                cx.emit(LibraryEvent::PlaylistChanged(changed));
+                if refresh || this.playlist(&changed).is_none() {
+                    cx.emit(LibraryEvent::PlaylistChanged(changed));
+                }
             },
             cx,
         );
@@ -2526,7 +2606,11 @@ impl Library {
         }
         let added = playlist_id.clone();
         let known = match addition {
-            Addition::Album(_) => self.contents.get(&playlist_id).cloned().unwrap_or_default(),
+            Addition::Album(_) => self
+                .contents
+                .get(&playlist_id)
+                .map(|membership| membership.tracks.clone())
+                .unwrap_or_default(),
             Addition::Tracks(_) => HashSet::new(),
         };
         let name = self
@@ -2751,8 +2835,12 @@ impl Library {
             |playlist| playlist.track_count += added_count,
             cx,
         );
-        if let Some(ids) = self.contents.get_mut(playlist_id) {
-            ids.extend(track_ids);
+        self.reading.remove(playlist_id);
+        if let Some(membership) = self.contents.get_mut(playlist_id) {
+            membership.revision = None;
+            membership.tracks.extend(track_ids);
+        } else {
+            self.read_playlists(Shelf::of(playlist_id), cx);
         }
         cx.emit(LibraryEvent::TrackAdded {
             playlist: playlist_id.to_owned(),
@@ -2767,15 +2855,19 @@ impl Library {
         dropped_count: u32,
         cx: &mut Context<Self>,
     ) {
+        self.reading.remove(playlist_id);
         self.amend_playlist(
             playlist_id,
             |playlist| playlist.track_count = playlist.track_count.saturating_sub(dropped_count),
             cx,
         );
-        if let Some(ids) = self.contents.get_mut(playlist_id) {
+        if let Some(membership) = self.contents.get_mut(playlist_id) {
+            membership.revision = None;
             for track in &track_ids {
-                ids.remove(track);
+                membership.tracks.remove(track);
             }
+        } else {
+            self.read_playlists(Shelf::of(playlist_id), cx);
         }
         for track in track_ids {
             cx.emit(LibraryEvent::TrackDropped {
@@ -2797,15 +2889,15 @@ impl Library {
     /// Takes tracks out of a playlist and reports it once the provider agrees, with an Undo that
     /// adds them back at the end, the way every provider adds. Every copy of a named track goes,
     /// the way the page drops every row of it, so `rows` names a track once for each copy the
-    /// playlist holds and the count and the Undo follow it.
+    /// playlist holds and the count and the Undo follow it. Says whether the change started.
     pub fn remove_tracks_from_playlist(
         &mut self,
         playlist_id: String,
         rows: Vec<String>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if rows.is_empty() {
-            return;
+            return true;
         }
         let mut seen = HashSet::new();
         let track_ids: Vec<String> = rows
@@ -2842,7 +2934,7 @@ impl Library {
                 this.note_removed(&emptied, gone, dropped_count, cx);
             },
             cx,
-        );
+        )
     }
 
     /// Takes the order the listener left a playlist's page in. `seen` is the order the page
@@ -2862,6 +2954,16 @@ impl Library {
             .and_modify(|pending| pending.wanted.clone_from(&wanted))
             .or_insert(PendingOrder { base: seen, wanted });
         self.arm_reorders(REORDER_PAUSE, cx);
+    }
+
+    /// Whether a playlist change is running, so another one cannot start yet.
+    pub fn playlist_busy(&self) -> bool {
+        self.playlist_task.is_some()
+    }
+
+    /// The account generation of `shelf`, so a delayed edit can refuse to run after a switch.
+    pub fn shelf_epoch(&self, shelf: Shelf) -> u64 {
+        self.epochs[shelf.slot()]
     }
 
     /// Whether the playlist has a new order that is not written yet, or is being written.
@@ -3180,7 +3282,7 @@ impl Library {
         let held = self.contents.get(&playlist_id);
         let tracks: Vec<String> = tracks
             .into_iter()
-            .filter(|track| !held.is_some_and(|held| held.contains(track)))
+            .filter(|track| !held.is_some_and(|held| held.tracks.contains(track)))
             .collect();
         self.add_tracks_to_playlist(playlist_id, Addition::Tracks(tracks), cx);
     }
@@ -3196,7 +3298,7 @@ impl Library {
     }
 
     pub fn holds(&self, playlist_id: &str, track_id: &str) -> Option<bool> {
-        Some(self.contents.get(playlist_id)?.contains(track_id))
+        Some(self.contents.get(playlist_id)?.tracks.contains(track_id))
     }
 
     /// Gives each coverless streaming playlist the mosaic already on disk for it, and answers
@@ -3227,39 +3329,27 @@ impl Library {
     }
 
     fn build_mosaics(&mut self, cx: &mut Context<Self>) {
-        let wanted = self.adopt_mosaics();
+        let wanted: Vec<_> = self
+            .adopt_mosaics()
+            .into_iter()
+            .filter(|(id, _)| !self.mosaics.contains_key(id) && !self.is_editable(id))
+            .collect();
         let Some(client) = self.session.read(cx).client() else {
             return;
         };
-
-        for (id, stamp) in wanted {
-            if self.mosaics.contains_key(&id) {
-                continue;
-            }
-            if self.is_editable(&id) {
-                continue;
-            }
-
-            let io = self.io.clone();
-            let client = client.clone();
-            let asked = id.clone();
-            let key = id.clone();
-            let task = cx.spawn(async move |this, cx| {
-                let covers = join(io.spawn(async move {
-                    let _turn = READS.acquire().await;
-                    client.playlist_covers(&asked, mosaic::TILES).await
-                }))
-                .await;
-                match covers {
-                    Ok(covers) => {
-                        this.update(cx, |this, cx| this.paint_mosaic(id, stamp, covers, cx))
-                            .ok();
-                    }
-                    Err(error) => log::warn!("library: cannot read playlist covers: {error:#}"),
+        self.mosaics.extend(mosaic::fetch_covers(
+            &self.io,
+            client,
+            wanted,
+            Some(&READS),
+            |this| &mut this.mosaics,
+            |this, id, stamp, covers, cx| {
+                if this.mosaic_stamp(&id) == Some(stamp) {
+                    this.paint_mosaic(id, stamp, covers, cx);
                 }
-            });
-            self.mosaics.insert(key, task);
-        }
+            },
+            cx,
+        ));
     }
 
     fn mosaic_stamp(&self, id: &str) -> Option<u32> {
@@ -3287,28 +3377,16 @@ impl Library {
             return;
         }
 
-        let io = self.io.clone();
-        let http = cx.http_client();
-        let built_for = id.clone();
-        let key = id.clone();
-        let task = cx.spawn(async move |this, cx| {
-            let built =
-                join(io.spawn(async move { mosaic::build(http, &built_for, stamp, covers).await }))
-                    .await;
-
-            this.update(cx, |this, cx| {
-                this.mosaics.remove(&id);
-                match built {
-                    Ok(cover) => {
-                        this.set_playlist_cover(&id, cover);
-                        cx.notify();
-                    }
-                    Err(error) => log::warn!("library: cannot build a mosaic: {error:#}"),
-                }
-            })
-            .ok();
-        });
-        self.mosaics.insert(key, task);
+        let task = mosaic::paint(
+            &self.io,
+            id.clone(),
+            stamp,
+            covers,
+            |this| &mut this.mosaics,
+            Self::set_playlist_cover,
+            cx,
+        );
+        self.mosaics.insert(id, task);
     }
 
     fn set_playlist_cover(&mut self, id: &str, cover: String) {
@@ -3340,41 +3418,75 @@ impl Library {
         client: Arc<dyn MusicApi>,
         cx: &mut Context<Self>,
     ) {
-        for id in wanted {
-            let io = self.io.clone();
-            let client = client.clone();
-            let key = id.clone();
-            let asked = id.clone();
-            let task = cx.spawn(async move |this, cx| {
-                let listed = join(io.spawn(async move {
+        if wanted.is_empty() {
+            return;
+        }
+        let keys = wanted.clone();
+        let wanted: Vec<_> = wanted
+            .into_iter()
+            .map(|id| {
+                let stamp = self.mosaic_stamp(&id);
+                (id, stamp)
+            })
+            .collect();
+        let requests: Vec<_> = wanted
+            .iter()
+            .map(|(id, stamp)| (id.clone(), stamp.map_or(0, |_| mosaic::TILES)))
+            .collect();
+        let task = Rc::new_cyclic(|batch| {
+            let batch = batch.clone();
+            self.io.load(
+                async move {
                     let _turn = READS.acquire().await;
-                    let tracks = client.playlist_tracks(&asked).await?;
-                    let covers = music::distinct_covers(&tracks, mosaic::TILES);
-                    let ids: HashSet<String> =
-                        tracks.into_iter().filter_map(|track| track.id).collect();
-                    anyhow::Ok((ids, covers))
-                }))
-                .await;
-
-                this.update(cx, |this, cx| {
-                    this.reading.remove(&key);
-                    match listed {
-                        Ok((ids, covers)) => {
-                            if let Some(stamp) = this.mosaic_stamp(&key) {
-                                this.paint_mosaic(key.clone(), stamp, covers, cx);
-                            }
-                            this.contents.insert(key, ids);
-                            cx.notify();
+                    Ok(client.playlist_memberships(&requests).await)
+                },
+                move |this, listed, cx| {
+                    let Some(batch) = batch.upgrade() else { return };
+                    let mut listed = listed
+                        .unwrap_or_else(|error| {
+                            log::warn!("library: cannot read playlist membership: {error:#}");
+                            Vec::new()
+                        })
+                        .into_iter();
+                    for (id, requested_stamp) in wanted {
+                        let result = listed.next();
+                        if !this
+                            .reading
+                            .get(&id)
+                            .is_some_and(|task| Rc::ptr_eq(task, &batch))
+                        {
+                            continue;
                         }
-                        Err(error) => {
-                            log::warn!("library: cannot read a playlist: {error:#}")
+                        this.reading.remove(&id);
+                        match result {
+                            Some(Ok(membership)) => {
+                                if !this.mosaics.contains_key(&id)
+                                    && let Some(stamp) = requested_stamp
+                                    && this.mosaic_stamp(&id) == Some(stamp)
+                                {
+                                    this.paint_mosaic(id.clone(), stamp, membership.covers, cx);
+                                }
+                                this.contents.insert(
+                                    id,
+                                    Membership {
+                                        tracks: membership.tracks,
+                                        revision: membership.revision,
+                                    },
+                                );
+                            }
+                            Some(Err(error)) => {
+                                log::warn!("library: cannot read a playlist: {error:#}")
+                            }
+                            None => {}
                         }
                     }
-                })
-                .ok();
-            });
-            self.reading.insert(id.clone(), task);
-        }
+                    cx.notify();
+                },
+                cx,
+            )
+        });
+        self.reading
+            .extend(keys.into_iter().map(|id| (id, task.clone())));
     }
 
     pub fn playlist(&self, id: &str) -> Option<&Playlist> {
@@ -3452,24 +3564,20 @@ impl Library {
             on_result(self, Err(()), cx);
             return false;
         }
+        if self.refuse_guest(shelf, cx) {
+            log::debug!("library: cannot {action} as a guest");
+            on_result(self, Err(()), cx);
+            return false;
+        }
         let Some(client) = self.session.read(cx).client_of(shelf) else {
             log::warn!("library: cannot {action} while signed out");
             Toasts::show(Outcome::Failed, "toast-playlist-signed-out", cx);
             on_result(self, Err(()), cx);
             return false;
         };
-        let catalog = invalidated
-            .first()
-            .and_then(|id| self.session.read(cx).catalog(id));
         let io = self.io.clone();
         self.playlist_task = Some(cx.spawn(async move |this, cx| {
             let result = join(io.spawn(async move { mutation(client).await })).await;
-            // A change that failed part way may still have landed in part.
-            if let Some(catalog) = catalog {
-                for id in &invalidated {
-                    catalog.invalidate_playlist(id).await;
-                }
-            }
             this.update(cx, |this, cx| {
                 this.playlist_task = None;
                 match result {
@@ -3500,6 +3608,24 @@ impl Library {
             })
             .ok();
         }));
+        true
+    }
+
+    /// Whether a change to `shelf` comes from a guest session, which can browse and play but not
+    /// change anything on the account. A local shelf with a library of its own still takes the
+    /// change. A refusal tells the listener to sign in, and the caller stops before asking.
+    fn refuse_guest(&self, shelf: Shelf, cx: &mut Context<Self>) -> bool {
+        let session = self.session.read(cx);
+        if !session.guest() || (shelf.local() && session.client_of(shelf).is_some()) {
+            return false;
+        }
+        let Some(provider) = session.provider_name() else {
+            return false;
+        };
+        let toast = Toast::new(Outcome::Failed, "toast-guest-refused")
+            .name(provider)
+            .open("toast-sign-in", Target::ProviderSettings);
+        Toasts::post(toast, cx);
         true
     }
 
@@ -3538,7 +3664,10 @@ impl Library {
         amend: impl FnOnce(&mut Playlist),
         cx: &mut Context<Self>,
     ) {
-        if self.amend_playlist_quietly(id, amend) {
+        if self.amend_playlist_quietly(id, |playlist| {
+            amend(playlist);
+            playlist.revision = None;
+        }) {
             cx.notify();
         }
     }
@@ -3598,50 +3727,120 @@ impl Library {
     }
 
     /// Drops what is cached for the playlists another client changed, so their pages read
-    /// again. A change to the library's own lists reloads the streaming shelf, while a change
-    /// inside a playlist only reads the playlist list again for its name, cover and count.
+    /// again. Root-list changes refresh playlists and pins. Changes inside individual playlists
+    /// refresh their summary rows.
     pub(crate) fn changed_elsewhere(
         &mut self,
-        playlists: HashSet<String>,
-        listed: bool,
+        playlists: HashMap<String, Option<Vec<u8>>>,
+        library_changed: bool,
+        list_changed: bool,
         cx: &mut Context<Self>,
     ) {
-        for id in playlists {
-            self.reading.remove(&id);
-            self.contents.remove(&id);
-            cx.emit(LibraryEvent::PlaylistChanged(id));
-        }
-        match listed {
-            true => self.refresh(Shelf::Streaming, cx),
-            false => {
-                // a change that only names a playlist may still have moved the pins
-                self.sync_pin_targets(cx);
-                self.relist(cx);
+        let mut membership_only = false;
+        for (id, revision) in &playlists {
+            let membership_current = revision.as_ref().is_some_and(|revision| {
+                self.contents.get(id).and_then(|row| row.revision.as_ref()) == Some(revision)
+            });
+            if !membership_current {
+                self.reading.remove(id);
+                self.contents.remove(id);
+                membership_only |= revision.as_ref().is_some_and(|revision| {
+                    self.playlist(id).and_then(|row| row.revision.as_ref()) == Some(revision)
+                });
             }
+            cx.emit(LibraryEvent::PlaylistChangedRemotely(
+                id.clone(),
+                revision.clone(),
+            ));
         }
+        if library_changed {
+            self.refresh(Shelf::Streaming, cx);
+            return;
+        }
+        if list_changed
+            || self.pin_targets.as_deref().is_some_and(|pins| {
+                pins.iter().any(|pin| {
+                    pin.pinned
+                        && pin.kind == music::PinTargetKind::Playlist
+                        && pin
+                            .uri
+                            .rsplit_once(':')
+                            .is_some_and(|(_, id)| playlists.contains_key(id))
+                })
+            })
+        {
+            self.sync_pin_targets(cx);
+        }
+        if membership_only && !list_changed {
+            self.read_playlists(Shelf::Streaming, cx);
+        }
+        self.relist(
+            if list_changed {
+                HashMap::new()
+            } else {
+                playlists
+            },
+            cx,
+        );
     }
 
-    /// Reads the streaming shelf's playlists again and leaves its other parts as they are. A
-    /// shelf still loading brings its playlists anyway, so nothing more is asked of it.
-    fn relist(&mut self, cx: &mut Context<Self>) {
+    /// Reads the streaming shelf's playlists and coalesces notifications that arrive during a read.
+    fn relist(&mut self, changed: HashMap<String, Option<Vec<u8>>>, cx: &mut Context<Self>) {
         let Some(client) = self.session.read(cx).client_of(Shelf::Streaming) else {
             return;
         };
-        let held = self.held_mut(Shelf::Streaming);
-        if !matches!(held.state, LibraryState::Ready(_))
-            || held.awaited.contains(&LibraryPart::Playlists)
+        if self.relisting.is_some()
+            || self
+                .held(Shelf::Streaming)
+                .awaited
+                .contains(&LibraryPart::Playlists)
         {
+            match self.pending_relist.as_mut() {
+                Some(pending) if changed.is_empty() => pending.clear(),
+                Some(pending) if !pending.is_empty() => pending.extend(changed),
+                Some(_) => {}
+                None => self.pending_relist = Some(changed),
+            }
+            return;
+        }
+        let selected = !changed.is_empty();
+        let held = self.held_mut(Shelf::Streaming);
+        if !matches!(held.state, LibraryState::Ready(_)) {
+            return;
+        }
+        let ids: Vec<_> = held
+            .state
+            .playlists()
+            .iter()
+            .filter(|playlist| {
+                changed
+                    .get(&playlist.id)
+                    .is_some_and(|revision| revision.is_none() || playlist.revision != *revision)
+            })
+            .map(|playlist| playlist.id.clone())
+            .collect();
+        if selected && ids.is_empty() {
             return;
         }
         held.stale.insert(LibraryPart::Playlists);
         self.relisting = Some(self.io.load(
-            async move { client.playlists().await },
+            async move {
+                if selected && let Some(snapshots) = client.playlist_snapshots(ids.clone()).await {
+                    let returned: HashSet<_> =
+                        snapshots.iter().map(|row| row.id.as_str()).collect();
+                    if ids.iter().all(|id| returned.contains(id.as_str())) {
+                        return Ok((true, snapshots));
+                    }
+                }
+                client.playlists().await.map(|playlists| (false, playlists))
+            },
             |this, loaded, cx| {
                 this.relisting = None;
                 // a failed read leaves the playlists on screen as they were, with no problem
                 // noted that only a full refresh would clear
                 match loaded {
-                    Ok(playlists) => {
+                    Ok((true, snapshots)) => this.land_playlist_snapshots(snapshots, cx),
+                    Ok((false, playlists)) => {
                         this.land(Shelf::Streaming, Landed::Playlists(Ok(playlists)), cx)
                     }
                     Err(error) => {
@@ -3651,9 +3850,39 @@ impl Library {
                             .remove(&LibraryPart::Playlists);
                     }
                 }
+                if let Some(changed) = this.pending_relist.take() {
+                    this.relist(changed, cx);
+                }
             },
             cx,
         ));
+    }
+
+    /// Updates only rows that arrived and keeps root-list visibility on each row.
+    fn land_playlist_snapshots(&mut self, snapshots: Vec<Playlist>, cx: &mut Context<Self>) {
+        if snapshots.is_empty() {
+            self.held_mut(Shelf::Streaming)
+                .stale
+                .remove(&LibraryPart::Playlists);
+            return;
+        }
+        let mut snapshots: HashMap<_, _> = snapshots
+            .into_iter()
+            .map(|playlist| (playlist.id.clone(), playlist))
+            .collect();
+        let playlists = self
+            .state(Shelf::Streaming)
+            .playlists()
+            .iter()
+            .map(|previous| {
+                let Some(mut updated) = snapshots.remove(&previous.id) else {
+                    return previous.clone();
+                };
+                updated.public = previous.public;
+                updated
+            })
+            .collect();
+        self.land(Shelf::Streaming, Landed::Playlists(Ok(playlists)), cx);
     }
 
     /// Loads a shelf again from its provider. A shelf that is showing rows keeps them, each part
@@ -3699,6 +3928,7 @@ impl Library {
         // a full load lands the playlists too, and two of them would list each one twice
         if shelf == Shelf::Streaming {
             self.relisting = None;
+            self.pending_relist = None;
         }
         let session = self.session.read(cx);
         let Some(client) = session.client_of(shelf) else {
@@ -3735,13 +3965,23 @@ impl Library {
         let playlists = client.clone();
         let albums = client.clone();
         let artists = client.clone();
+        let (albums_out, albums_in) = oneshot::channel();
         let mut tasks = vec![
             self.stream(
                 shelf,
                 LibraryPart::Tracks,
                 async move {
                     match shape {
-                        Shape::Saved => tracks.saved_tracks_paged().await,
+                        Shape::Saved => match tracks.saved_collection_paged().await {
+                            Some(pages) => {
+                                albums_out.send(Some(pages.albums)).ok();
+                                Ok(pages.tracks)
+                            }
+                            None => {
+                                albums_out.send(None).ok();
+                                tracks.saved_tracks_paged().await
+                            }
+                        },
                         Shape::Catalog(_) => tracks.all_tracks_paged().await,
                     }
                 },
@@ -3758,7 +3998,10 @@ impl Library {
                 LibraryPart::Albums,
                 async move {
                     match shape {
-                        Shape::Saved => albums.saved_albums_paged().await,
+                        Shape::Saved => match albums_in.await? {
+                            Some(pages) => Ok(pages),
+                            None => albums.saved_albums_paged().await,
+                        },
                         Shape::Catalog(_) => albums.all_albums_paged().await,
                     }
                 },
@@ -3893,6 +4136,9 @@ impl Library {
         let before =
             (arrived && part == LibraryPart::Playlists && !shelf.local()).then(|| counts(self));
         let held = self.held_mut(shelf);
+        let listed = shelf == Shelf::Streaming
+            && part == LibraryPart::Playlists
+            && held.awaited.contains(&part);
         held.expected.remove(&part);
         if arrived {
             shed(&mut held.state, &mut held.stale, part);
@@ -3904,13 +4150,22 @@ impl Library {
         if arrived {
             self.keep(shelf, Kind::Listed, part, cx);
         }
-        // A streaming playlist's contents are never read again once known, so one whose count
-        // moved, or that is gone, drops them here and the read below fetches them afresh.
+        // A changed revision, or a changed count when revisions are unavailable, reloads membership.
         if let Some(before) = before {
-            let fresh = counts(self);
-            self.contents.retain(|id, _| {
+            let fresh: HashMap<_, _> = self.shelves[shelf.slot()]
+                .state
+                .playlists()
+                .iter()
+                .map(|row| (row.id.as_str(), row))
+                .collect();
+            self.contents.retain(|id, membership| {
                 Shelf::of(id) != shelf
-                    || (fresh.contains_key(id) && fresh.get(id) == before.get(id))
+                    || fresh.get(id.as_str()).is_some_and(|row| {
+                        match row.revision.as_ref().zip(membership.revision.as_ref()) {
+                            Some((new, old)) if !new.is_empty() && !old.is_empty() => new == old,
+                            _ => before.get(id) == Some(&row.track_count),
+                        }
+                    })
             });
         }
         if part == LibraryPart::Playlists {
@@ -3918,6 +4173,9 @@ impl Library {
             if shelf == Shelf::Streaming {
                 self.build_mosaics(cx);
             }
+        }
+        if listed && let Some(changed) = self.pending_relist.take() {
+            self.relist(changed, cx);
         }
         cx.notify();
     }

@@ -13,7 +13,6 @@ use music::GenreItem;
 use state::{Home, Network, Playback, Sonora};
 use ui::{ActiveTheme as _, Lazy, Mode, Popup, Scrollbar, Scroller};
 
-use crate::shared::cells;
 use crate::shared::picks::{Picks, Shape};
 use crate::shared::shelves::Shelves;
 use crate::shared::tracks::{PlaybackStatus, playback_status};
@@ -152,6 +151,9 @@ impl HomeView {
     /// failed otherwise. Asking for the feed again is the retry, and it starts the pauses
     /// between tries over.
     fn failure(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.home.read(cx).is_local(cx) {
+            return None;
+        }
         let reason = match Network::lost(cx) {
             true => None,
             false => Some(self.home.read(cx).error()?.to_owned()),
@@ -176,6 +178,13 @@ impl HomeView {
 
 impl Render for HomeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let session = Sonora::global(cx).session.read(cx);
+        if session.local_only() && session.local_paths().is_empty() && !session.scanning() {
+            return div()
+                .size_full()
+                .child(crate::shared::local::unconfigured("home-local-folder"))
+                .into_any_element();
+        }
         if let Some(failure) = self.failure(cx) {
             return div()
                 .id("home-failure")
@@ -186,7 +195,10 @@ impl Render for HomeView {
         }
 
         let theme = *cx.theme();
-        let available = cells::content_width(window, theme.metrics.inset * 2., cx);
+        // The side padding sits on whole pixels, so Quick picks and the shelves under it are
+        // laid out from one width and end on the same pixel at either side.
+        let pad = window.pixel_snap(theme.metrics.inset + Chrome::margin(window, cx));
+        let available = (Chrome::content(window, cx) - pad * 2.).max(ui::MIN_CONTENT);
         if (available - self.width).abs() >= STEADY {
             self.width = available;
         }
@@ -208,15 +220,16 @@ impl Render for HomeView {
         let shelves = self
             .shelves
             .update(cx, |shelves, cx| match sections.is_empty() && feeding {
-                true => shelves.pending(width, cx),
+                true => shelves.pending(width, window, cx),
                 false => vec![shelves.render(sections, Mode::Grid, width, window, cx)],
             });
 
         Scroller::new("home-page", &self.scrollbar)
             .hold()
-            .bottom_inset(crate::chrome::Chrome::bottom(cx))
+            .bottom_inset(crate::chrome::Chrome::track_bottom(cx))
+            .top_inset(crate::chrome::Chrome::sheet_corners(cx).top_right)
             .py(theme.metrics.inset)
-            .px(theme.metrics.inset + crate::chrome::Chrome::margin(window, cx))
+            .px(pad)
             .child(
                 div()
                     .flex()

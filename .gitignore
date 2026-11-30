@@ -4,10 +4,10 @@
 /.direnv
 __pycache__/
 /.idea
-/flatpak/flatpak-repo
-/flatpak/cargo-sources.json
-/flatpak/*.flatpak
-/flatpak/flatpak
+/packaging/flatpak/flatpak-repo
+/packaging/flatpak/cargo-sources.json
+/packaging/flatpak/*.flatpak
+/packaging/flatpak/flatpak
 /.flatpak-builder
 # fonts that may not be shared, built in only from a local copy
 /assets/fonts/local

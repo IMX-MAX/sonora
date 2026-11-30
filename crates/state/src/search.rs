@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::mem::DropGuard;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use gpui::{App, Context, Entity, Task};
 use music::link::{self, Linked};
-use music::{Album, ArtistRef, Found, MusicApi, Playlist, SavedArtist, Track};
+use music::{Album, ArtistRef, Found, MusicApi, Playlist, SavedArtist, SearchPart, Track};
 use serde::{Deserialize, Serialize};
 use tokio::task::AbortHandle;
 
@@ -140,7 +142,7 @@ impl Hit {
 }
 
 /// What the provider answered a search with, before it is ranked against the library.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Catalog {
     pub(crate) tracks: Vec<Track>,
     pub(crate) albums: Vec<Album>,
@@ -185,16 +187,6 @@ struct Scored {
     hit: Hit,
 }
 
-/// Aborts a provider request when the search task waiting on it is dropped, so a query the
-/// user typed past stops asking and stops retrying.
-struct Abort(AbortHandle);
-
-impl Drop for Abort {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 /// A search against the provider and the library, ranked into hits as the answers land. The
 /// search page holds two: one for the results of a submitted query and one that suggests hits
 /// while the query is typed.
@@ -208,6 +200,8 @@ pub struct Search {
     catalog: Catalog,
     portraits: HashMap<String, String>,
     hits: Vec<Hit>,
+    preview_hits: Option<Vec<Hit>>,
+    preview_columns: bool,
     loading: bool,
     error: Option<String>,
     session: Entity<Session>,
@@ -234,6 +228,11 @@ impl Search {
                 this.query.clear();
                 this.ask(&pending, cx);
             }
+            SessionEvent::LocalChanged if this.session.read(cx).local_only() => {
+                let pending = this.query.clone();
+                this.forget_results();
+                this.ask(&pending, cx);
+            }
             SessionEvent::Reconnected | SessionEvent::WentOffline | SessionEvent::LocalChanged => {}
         })
         .detach();
@@ -248,6 +247,8 @@ impl Search {
             catalog: Catalog::default(),
             portraits: HashMap::new(),
             hits: Vec::new(),
+            preview_hits: None,
+            preview_columns: false,
             loading: false,
             error: None,
             session,
@@ -256,6 +257,12 @@ impl Search {
             task: None,
             faces: None,
         }
+    }
+
+    /// Delivers early provider results to the full search page's columns.
+    pub fn with_column_previews(mut self) -> Self {
+        self.preview_columns = true;
+        self
     }
 
     pub fn query(&self) -> &str {
@@ -269,6 +276,17 @@ impl Search {
 
     pub fn hits(&self) -> &[Hit] {
         &self.hits
+    }
+
+    /// Gives wide-layout columns their early results, excluding a leading hit already shown above.
+    pub fn column_hits(&self) -> &[Hit] {
+        let hits = self.preview_hits.as_deref().unwrap_or(&self.hits);
+        if let Some((first, rest)) = hits.split_first()
+            && self.best().is_some_and(|best| same_hit(first, best))
+        {
+            return rest;
+        }
+        hits
     }
 
     pub fn of(&self, kind: Kind) -> impl Iterator<Item = &Hit> {
@@ -297,6 +315,7 @@ impl Search {
         self.catalog.clear();
         self.portraits.clear();
         self.hits.clear();
+        self.preview_hits = None;
         self.loading = false;
         self.error = None;
     }
@@ -310,6 +329,7 @@ impl Search {
             return;
         }
         self.query = query.clone();
+        self.preview_hits = None;
         self.matching = query.clone();
         self.linked = None;
         self.error = None;
@@ -333,11 +353,13 @@ impl Search {
 
         self.rank(cx);
 
-        let Some(client) = self.session.read(cx).client() else {
+        let Some(client) = self.session.read(cx).browsing_client() else {
             self.loading = false;
             cx.notify();
             return;
         };
+        // an offline run searches the local files, which say nothing about the network
+        let local = self.session.read(cx).local_only();
 
         if let Some((slug, _)) = &linked
             && self.session.read(cx).provider_slug() != Some(*slug)
@@ -350,6 +372,7 @@ impl Search {
         cx.notify();
 
         let io = self.io.clone();
+        let preview_columns = self.preview_columns;
         self.task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DEBOUNCE).await;
 
@@ -398,8 +421,43 @@ impl Search {
                 .ok();
             }
 
-            let request = io.spawn(async move { client.search_all(&asked).await });
-            let _abort = Abort(request.abort_handle());
+            let (preview, mut updates) = tokio::sync::mpsc::channel(4);
+            let request = io.spawn(async move {
+                if preview_columns {
+                    client.search_with_preview(&asked, preview).await
+                } else {
+                    drop(preview);
+                    client.search_all(&asked).await
+                }
+            });
+            let _abort =
+                DropGuard::new(request.abort_handle(), |handle: AbortHandle| handle.abort());
+            let mut pending = None;
+            while let Some(part) = updates.recv().await {
+                let current = this.update(cx, |this, cx| {
+                    if this.query != query {
+                        return false;
+                    }
+                    let pending = pending.get_or_insert_with(|| this.catalog.clone());
+                    match part {
+                        SearchPart::Tracks(rows) => pending.tracks = rows,
+                        SearchPart::Albums(rows) => pending.albums = rows,
+                        SearchPart::Artists(rows) => pending.artists = rows,
+                        SearchPart::Playlists(rows) => pending.playlists = rows,
+                    }
+                    let mut hits = this.ranked(pending, cx);
+                    if let Some(linked) = &this.linked {
+                        hits.retain(|hit| !same_hit(hit, linked));
+                        hits.insert(0, linked.clone());
+                    }
+                    this.preview_hits = Some(hits);
+                    cx.notify();
+                    true
+                });
+                if !current.unwrap_or(false) {
+                    return;
+                }
+            }
             let found = request
                 .await
                 .unwrap_or_else(|error| Found::failed(error.into()));
@@ -409,6 +467,7 @@ impl Search {
                     return;
                 }
                 this.loading = false;
+                this.preview_hits = None;
 
                 // a part that failed keeps what it showed before, so a refused request
                 // never blanks the page; the query counts as served only once every part
@@ -427,9 +486,12 @@ impl Search {
                     artists: salvaged(found.artists, kept_artists, &mut trouble),
                 };
                 match trouble.first() {
-                    Some(reason) => Network::failed(reason, cx),
+                    Some(reason) if !local => Network::failed(reason, cx),
+                    Some(_) => {}
                     None => {
-                        Network::reached(cx);
+                        if !local {
+                            Network::reached(cx);
+                        }
                         this.served = Some(query);
                     }
                 }
@@ -442,6 +504,8 @@ impl Search {
         }));
     }
 
+    /// Fetches the portraits of the artist hits that have none, each from the client of the
+    /// shelf its id belongs to, since a provider refuses a batch holding another's ids.
     fn fetch_portraits(&mut self, cx: &mut Context<Self>) {
         let wanted: Vec<String> = self
             .hits
@@ -458,23 +522,41 @@ impl Search {
             return;
         }
 
-        let Some(client) = self.session.read(cx).client() else {
-            return;
-        };
+        let session = self.session.read(cx);
+        let batches: Vec<(Arc<dyn MusicApi>, Vec<String>)> = [Shelf::Streaming, Shelf::Local]
+            .into_iter()
+            .filter_map(|shelf| {
+                let ids: Vec<String> = wanted
+                    .iter()
+                    .filter(|id| Shelf::of(id) == shelf)
+                    .cloned()
+                    .collect();
+                let client = session.client_of(shelf).filter(|_| !ids.is_empty())?;
+                Some((client, ids))
+            })
+            .collect();
 
         let io = self.io.clone();
-        let asked = wanted.clone();
         self.faces = Some(cx.spawn(async move |this, cx| {
-            let found = join(io.spawn(async move { client.artist_images(wanted).await })).await;
+            let mut answered = Vec::new();
+            for (client, wanted) in batches {
+                let asked = wanted.clone();
+                let found = join(io.spawn(async move { client.artist_images(wanted).await })).await;
+                if let Ok(found) = found {
+                    answered.push((asked, found));
+                }
+            }
+            if answered.is_empty() {
+                return;
+            }
 
             this.update(cx, |this, cx| {
-                let Ok(found) = found else {
-                    return;
-                };
-                for id in asked {
-                    this.portraits.entry(id).or_default();
+                for (asked, found) in answered {
+                    for id in asked {
+                        this.portraits.entry(id).or_default();
+                    }
+                    this.portraits.extend(found);
                 }
-                this.portraits.extend(found);
                 this.rank(cx);
             })
             .ok();
@@ -489,24 +571,34 @@ impl Search {
             return;
         }
 
-        self.hits = {
-            let held = self.library.read(cx);
-            let state = held.state(Shelf::Streaming);
-            rank(
-                state.tracks(),
-                state.albums(),
-                state.playlists(),
-                &self.catalog,
-                &self.portraits,
-                query,
-            )
-        };
+        self.hits = self.ranked(&self.catalog, cx);
         if let Some(linked) = &self.linked {
             self.hits.retain(|hit| !same_hit(hit, linked));
             self.hits.insert(0, linked.clone());
         }
         self.fetch_portraits(cx);
         cx.notify();
+    }
+
+    /// Ranks `catalog` against the library. A streaming run reaches the local files too, so a
+    /// local song turns up beside the provider's.
+    fn ranked(&self, catalog: &Catalog, cx: &Context<Self>) -> Vec<Hit> {
+        let held = self.library.read(cx);
+        let shelves = match self.session.read(cx).local_only() {
+            true => vec![held.state(Shelf::Local)],
+            false => vec![held.state(Shelf::Streaming), held.state(Shelf::Local)],
+        };
+        let tracks: Vec<&[Track]> = shelves.iter().map(|state| state.tracks()).collect();
+        let albums: Vec<&[Album]> = shelves.iter().map(|state| state.albums()).collect();
+        let playlists: Vec<&[Playlist]> = shelves.iter().map(|state| state.playlists()).collect();
+        rank(
+            &tracks,
+            &albums,
+            &playlists,
+            catalog,
+            &self.portraits,
+            self.matching.trim(),
+        )
     }
 }
 
@@ -568,12 +660,12 @@ fn same_hit(left: &Hit, right: &Hit) -> bool {
 }
 
 /// The hits for `asked`, best first: the provider's `catalog` and what the library holds that
-/// fits, artists drawn from both. The command line ranks with this too, so it finds what the
-/// search page finds.
+/// fits, artists drawn from both. The library comes as one list per shelf. The command line
+/// ranks with this too, so it finds what the search page finds.
 pub(crate) fn rank(
-    library: &[Track],
-    albums: &[Album],
-    playlists: &[Playlist],
+    library: &[&[Track]],
+    albums: &[&[Album]],
+    playlists: &[&[Playlist]],
     catalog: &Catalog,
     portraits: &HashMap<String, String>,
     asked: &str,
@@ -604,9 +696,9 @@ pub(crate) fn matching(
     take: usize,
 ) -> Vec<Hit> {
     rank(
-        tracks,
-        albums,
-        playlists,
+        &[tracks],
+        &[albums],
+        &[playlists],
         &Catalog::default(),
         &HashMap::new(),
         asked,
@@ -617,7 +709,7 @@ pub(crate) fn matching(
     .collect()
 }
 
-fn songs(library: &[Track], catalog: &[Track], query: &Query) -> Vec<Scored> {
+fn songs(library: &[&[Track]], catalog: &[Track], query: &Query) -> Vec<Scored> {
     // Every fitting song is weighed by reference and only the ones that make the cut are copied,
     // so a short query that fits most of a large library stays cheap.
     let mut scored: Vec<(u32, u32, &Track)> = Vec::new();
@@ -625,6 +717,8 @@ fn songs(library: &[Track], catalog: &[Track], query: &Query) -> Vec<Scored> {
         true => HashSet::new(),
         false => library
             .iter()
+            .copied()
+            .flatten()
             .filter_map(|kept| kept.id.as_deref())
             .collect(),
     };
@@ -656,8 +750,13 @@ fn songs(library: &[Track], catalog: &[Track], query: &Query) -> Vec<Scored> {
         .collect()
 }
 
-fn albums_of(albums: &[Album], library: &[Track], catalog: &Catalog, query: &Query) -> Vec<Scored> {
-    let saved = albums.iter().map(|album| {
+fn albums_of(
+    albums: &[&[Album]],
+    library: &[&[Track]],
+    catalog: &Catalog,
+    query: &Query,
+) -> Vec<Scored> {
+    let saved = albums.iter().copied().flatten().map(|album| {
         (
             &album.id,
             &album.name,
@@ -735,9 +834,13 @@ fn albums_of(albums: &[Album], library: &[Track], catalog: &Catalog, query: &Que
         .collect()
 }
 
-fn playlists_of(playlists: &[Playlist], catalog: &[Playlist], query: &Query) -> Vec<Scored> {
+fn playlists_of(playlists: &[&[Playlist]], catalog: &[Playlist], query: &Query) -> Vec<Scored> {
     let total = catalog.len();
-    let saved = playlists.iter().map(|playlist| (playlist, None));
+    let saved = playlists
+        .iter()
+        .copied()
+        .flatten()
+        .map(|playlist| (playlist, None));
     let found = catalog
         .iter()
         .enumerate()
@@ -777,9 +880,9 @@ fn playlists_of(playlists: &[Playlist], catalog: &[Playlist], query: &Query) -> 
 /// place, so they come after the found ones unless their name fits the query better. A plain video
 /// channel credited on a track or album is never offered as an artist.
 fn artists(
-    library: &[Track],
+    library: &[&[Track]],
     catalog: &Catalog,
-    albums: &[Album],
+    albums: &[&[Album]],
     portraits: &HashMap<String, String>,
     query: &Query,
 ) -> Vec<Scored> {
@@ -798,12 +901,22 @@ fn artists(
             .filter(|url| !url.is_empty())
             .cloned();
         let at = match &id {
-            Some(id) => [by_id.get(id), unnamed.get(name)]
-                .into_iter()
-                .flatten()
-                .min()
-                .copied(),
-            None => by_name.get(name).copied(),
+            // a local artist keeps apart from a streaming one of the same name
+            Some(id) => [
+                by_id.get(id),
+                unnamed.get(name).filter(|_| !music::is_local_id(id)),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .copied(),
+            None => by_name.get(name).copied().filter(|at| {
+                tallies[*at]
+                    .2
+                    .id
+                    .as_deref()
+                    .is_none_or(|known| !music::is_local_id(known))
+            }),
         };
         match at {
             Some(at) => {
@@ -863,7 +976,7 @@ fn artists(
             record(artist, None, score, track.popularity, mine);
         }
     }
-    for album in albums {
+    for album in albums.iter().copied().flatten() {
         for artist in album.artist_refs.iter().filter(|artist| !artist.channel) {
             let Some(score) = favored(named(&artist.name, query), None) else {
                 continue;
@@ -885,17 +998,22 @@ fn artists(
 }
 
 fn sources<'a>(
-    library: &'a [Track],
+    library: &'a [&'a [Track]],
     catalog: &'a [Track],
 ) -> impl Iterator<Item = (&'a Track, Option<u32>)> {
     let total = catalog.len();
 
-    library.iter().map(|track| (track, None)).chain(
-        catalog
-            .iter()
-            .enumerate()
-            .map(move |(at, track)| (track, Some(placed(at, total)))),
-    )
+    library
+        .iter()
+        .copied()
+        .flatten()
+        .map(|track| (track, None))
+        .chain(
+            catalog
+                .iter()
+                .enumerate()
+                .map(move |(at, track)| (track, Some(placed(at, total)))),
+        )
 }
 
 fn placed(at: usize, total: usize) -> u32 {
@@ -1020,7 +1138,7 @@ mod tests {
             ..Catalog::default()
         };
 
-        super::rank(library, albums, &[], &catalog, &HashMap::new(), asked)
+        super::rank(&[library], &[albums], &[], &catalog, &HashMap::new(), asked)
     }
 
     fn track(name: &str, artists: &str, album: &str) -> Track {
@@ -1191,7 +1309,7 @@ mod tests {
 
         let portraits = HashMap::from([("artist-one".to_owned(), "https://portrait".to_owned())]);
         let hits = super::rank(
-            &[portrait],
+            &[&[portrait]],
             &[],
             &[],
             &Catalog::default(),

@@ -1,50 +1,23 @@
-mod aac;
-pub mod amll;
-pub mod apple;
-pub mod artwork;
-mod audio;
-pub mod boidu;
-mod calendar;
+//! What every provider implements and the app reads: the `MusicApi`, `MusicProvider` and
+//! `Player` contracts, the models they hand over, and what more than one provider needs, such
+//! as kept tracks, covers and links. Each provider is a crate of its own on top of this
+//! one, so `state` and `views` depend on the contract and never on a provider.
+
+pub mod calendar;
 pub mod connect;
 pub mod cover;
 pub mod credentials;
-pub mod deezer;
 pub mod drm;
-pub mod engine;
-pub mod equalizer;
 pub mod escape;
-pub mod export;
-pub mod jellyfin;
-pub mod kugou;
 pub mod link;
-#[cfg(test)]
-mod live_tests;
-pub mod local;
-pub mod lrclib;
-pub mod lyrics;
 mod models;
-mod mp4;
-pub mod musixmatch;
-pub mod netease;
 pub mod order;
-pub mod output;
 pub mod potoken;
 pub mod progress;
 mod redact;
-pub mod scrobble;
-mod sink;
 pub mod smart;
-pub mod soloist;
-mod spectrum;
-mod sponsorblock;
-pub mod spotify;
-mod stream;
-pub mod subsonic;
-pub mod tidal;
-mod trim;
 pub mod trouble;
 pub mod vault;
-pub mod youtube;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -55,28 +28,33 @@ use anyhow::Result;
 use async_trait::async_trait;
 use jiff::fmt::temporal::DateTimeParser;
 
-pub use audio::Meter;
-pub use equalizer::Equalizer;
+pub use calendar::ReleaseDate;
+pub use models::SearchPart;
 pub use models::{
     Album, AlbumCatalogue, AlbumDetail, Arrival, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
     Contributor, CoverSize, Credit, Found, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed,
     ImportedPlaylist, Lyrics, LyricsHit, LyricsLane, LyricsLine, LyricsQuery, LyricsWord,
     PinOutcome, PinTarget, PinTargetKind, Playlist, PlaylistDetail, ReleaseType, RomanizedText,
-    SavedArtist, Track, TrackKey, TrackTags, UserDetail, UserProfile, Voice, WritingSystem,
+    SavedArtist, ScanReport, Track, TrackKey, TrackTags, UserDetail, UserProfile, Voice,
+    WritingSystem,
 };
-pub use output::{Server as SoundServer, missing_bridge};
 pub use redact::redact;
 pub use smart::{
     Condition, FieldKind, Operand, OperandShape, Operator, Problem, Rule, RuleGroup, RuleProblem,
     SmartPlaylist, SmartPlaylistUpdate, SmartRules, field_kind, parse_number,
 };
-pub use spectrum::{Analyzer, Level, Listening, Spectrum, Watch};
-pub use sponsorblock::{SkipSegment, SponsorBlock};
+pub use sound::audio::Meter;
+pub use sound::equalizer::{self, Equalizer};
+pub use sound::export;
+pub use sound::output::{self, Server as SoundServer, missing_bridge};
+pub use sound::spectrum::{Analyzer, Level, Listening, Spectrum, Watch};
 
 pub const LOCAL_TRACK_PREFIX: &str = "local:";
 pub const LOCAL_ALBUM_PREFIX: &str = "local-album:";
 pub const LOCAL_ARTIST_PREFIX: &str = "local-artist:";
 pub const LOCAL_PLAYLIST_PREFIX: &str = "local-playlist:";
+/// Browse categories derived from the genre tags of local files.
+pub const LOCAL_GENRE_PREFIX: &str = "local-genre:";
 
 /// The most recommendations a provider hands one list of an album or artist page, so a
 /// rail never asks for or draws more than this many releases or artists.
@@ -90,11 +68,27 @@ pub fn is_local_id(id: &str) -> bool {
         || id.starts_with(LOCAL_ALBUM_PREFIX)
         || id.starts_with(LOCAL_ARTIST_PREFIX)
         || id.starts_with(LOCAL_PLAYLIST_PREFIX)
+        || id.starts_with(LOCAL_GENRE_PREFIX)
 }
 
-pub fn distinct_covers(tracks: &[Track], wanted: usize) -> Vec<String> {
-    let mut covers: Vec<String> = Vec::with_capacity(wanted);
-    for cover in tracks.iter().filter_map(|track| track.cover.as_deref()) {
+pub fn distinct_covers<'a>(
+    tracks: impl IntoIterator<Item = &'a Track>,
+    wanted: usize,
+) -> Vec<String> {
+    distinct_cover_urls(
+        tracks
+            .into_iter()
+            .filter_map(|track| track.cover.as_deref()),
+        wanted,
+    )
+}
+
+pub fn distinct_cover_urls<'a>(
+    urls: impl IntoIterator<Item = &'a str>,
+    wanted: usize,
+) -> Vec<String> {
+    let mut covers = Vec::with_capacity(wanted);
+    for cover in urls {
         if covers.len() == wanted {
             break;
         }
@@ -104,6 +98,13 @@ pub fn distinct_covers(tracks: &[Track], wanted: usize) -> Vec<String> {
     }
 
     covers
+}
+
+/// Track membership and artwork candidates for a playlist already listed in the library.
+pub struct PlaylistMembership {
+    pub tracks: HashSet<String>,
+    pub covers: Vec<String>,
+    pub revision: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +125,10 @@ pub enum Report {
 
 #[async_trait]
 pub trait MusicApi: Send + Sync {
+    /// Diagnostics and reconciled moves from the last local scan, empty for streaming sources.
+    fn scan_report(&self) -> ScanReport {
+        ScanReport::default()
+    }
     fn alive(&self) -> bool {
         true
     }
@@ -169,6 +174,16 @@ pub trait MusicApi: Send + Sync {
         Ok(ArtistCatalogue::default())
     }
 
+    /// Optionally publishes a usable part of the catalogue before the full result.
+    async fn artist_catalogue_with_preview(
+        &self,
+        id: &str,
+        known: &[Track],
+        _preview: tokio::sync::mpsc::Sender<ArtistCatalogue>,
+    ) -> Result<ArtistCatalogue> {
+        self.artist_catalogue(id, known).await
+    }
+
     /// The artist's songs for playback, with popular tracks first when available.
     /// Providers extend the overview's tracks with their ranked catalogue or release order.
     async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
@@ -186,6 +201,11 @@ pub trait MusicApi: Send + Sync {
     /// rest arrive. A provider that lists in one go leaves the default, which is one page.
     async fn saved_tracks_paged(&self) -> Result<Pages<Track>> {
         Ok(whole(self.saved_tracks().await?))
+    }
+
+    /// Opens both saved lists together when the provider can read them in one pass.
+    async fn saved_collection_paged(&self) -> Option<SavedCollectionPages> {
+        None
     }
 
     /// Every track the provider has. Only a `Shape::Catalog` provider answers.
@@ -209,11 +229,24 @@ pub trait MusicApi: Send + Sync {
     }
     async fn track(&self, track_id: &str) -> Result<Track>;
 
+    /// Resolves a group of track IDs, omitting unavailable rows.
+    async fn tracks_by_id(&self, ids: &[String]) -> Result<HashMap<String, Track>> {
+        use futures::StreamExt as _;
+        Ok(futures::stream::iter(ids.to_vec())
+            .map(|id| async move {
+                let track = self.track(&id).await.ok()?;
+                (track.id.as_ref() == Some(&id)).then_some((id, track))
+            })
+            .buffer_unordered(8)
+            .filter_map(std::future::ready)
+            .collect()
+            .await)
+    }
+
     /// Delete a track file from disk (only for local provider)
     async fn delete_track_file(&self, _track_id: &str) -> Result<()> {
         anyhow::bail!("this provider does not support file deletion")
     }
-    async fn track_playcount(&self, track_id: &str) -> Result<Option<u64>>;
 
     /// Tells the provider's own server whether a track is playing and where it is. It is sent on
     /// every start, pause, seek and stop, and never counts as a listen. A provider that keeps no
@@ -230,8 +263,9 @@ pub trait MusicApi: Send + Sync {
     }
 
     /// Tells the provider a track has started playing, so the play counts on the provider's
-    /// own side. A provider that keeps no history keeps the default and makes no request.
-    async fn report_play(&self, _track_id: &str) -> Result<()> {
+    /// own side. `playlist_id` names the playlist it came from, when there is one. A provider
+    /// that keeps no history keeps the default and makes no request.
+    async fn report_play(&self, _track_id: &str, _playlist_id: Option<&str>) -> Result<()> {
         Ok(())
     }
 
@@ -242,6 +276,12 @@ pub trait MusicApi: Send + Sync {
     }
 
     async fn playlists(&self) -> Result<Vec<Playlist>>;
+
+    /// Refreshes named playlists independently, leaving failed snapshots out of the result.
+    async fn playlist_snapshots(&self, _ids: Vec<String>) -> Option<Vec<Playlist>> {
+        None
+    }
+
     /// Changes the provider's own pin for `uri`, one of the uris `pin_targets` lists or
     /// `pin_uri` builds.
     async fn set_pinned(&self, _uri: &str, _pinned: bool) -> Result<PinOutcome> {
@@ -279,6 +319,24 @@ pub trait MusicApi: Send + Sync {
     /// Only a provider whose capabilities list `playlist_covers` answers.
     async fn set_playlist_cover(&self, _playlist_id: &str, _image: Option<&[u8]>) -> Result<()> {
         anyhow::bail!("this provider cannot change a playlist's cover")
+    }
+
+    /// Changes a playlist's cover and optionally its name, returning the cover URL when known.
+    async fn edit_playlist_appearance(
+        &self,
+        playlist_id: &str,
+        name: Option<&str>,
+        image: Option<&[u8]>,
+    ) -> Result<Option<String>> {
+        self.set_playlist_cover(playlist_id, image).await?;
+        if let Some(name) = name {
+            self.rename_playlist(playlist_id, name).await?;
+        }
+        Ok(self
+            .playlist(playlist_id)
+            .await
+            .ok()
+            .and_then(|detail| detail.playlist.cover))
     }
 
     /// Reads one playlist's smart rules and edit bookkeeping. Only a provider whose
@@ -374,6 +432,10 @@ pub trait MusicApi: Send + Sync {
 
     async fn set_artist_saved(&self, artist_id: &str, saved: bool) -> Result<()>;
     async fn album(&self, album_id: &str) -> Result<AlbumDetail>;
+    /// Reads album metadata for a song page when the provider can fetch it without the tracks.
+    async fn song_album(&self, _album_id: &str) -> Result<Option<Album>> {
+        Ok(None)
+    }
     async fn album_tracks(&self, album_id: &str) -> Result<Vec<Track>>;
 
     /// The rest of an album page, fetched once `album` has put the tracks up: the releases
@@ -390,6 +452,16 @@ pub trait MusicApi: Send + Sync {
         Ok(AlbumCatalogue::default())
     }
     async fn playlist(&self, playlist_id: &str) -> Result<PlaylistDetail>;
+
+    /// Loads a playlist in full, optionally sending ordered track batches as they arrive.
+    async fn playlist_with_preview(
+        &self,
+        playlist_id: &str,
+        _preview: tokio::sync::mpsc::Sender<PlaylistPreview>,
+    ) -> Result<PlaylistDetail> {
+        self.playlist(playlist_id).await
+    }
+
     async fn playlist_continuation(
         &self,
         _continuation: &str,
@@ -399,6 +471,41 @@ pub trait MusicApi: Send + Sync {
 
     async fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>>;
     async fn playlist_covers(&self, playlist_id: &str, wanted: usize) -> Result<Vec<String>>;
+
+    /// Reads artwork candidates in request order, with an independent result for each playlist.
+    async fn playlist_cover_batch(
+        &self,
+        ids: &[String],
+        wanted: usize,
+    ) -> Vec<Result<Vec<String>>> {
+        use futures::StreamExt as _;
+        futures::stream::iter(ids.iter().cloned())
+            .map(|id| async move { self.playlist_covers(&id, wanted).await })
+            .buffered(4)
+            .collect()
+            .await
+    }
+    /// Reads membership in request order. Each request also specifies how many covers it needs.
+    async fn playlist_memberships(
+        &self,
+        requests: &[(String, usize)],
+    ) -> Vec<Result<PlaylistMembership>> {
+        use futures::StreamExt as _;
+        futures::stream::iter(requests.iter().cloned())
+            .map(|(id, wanted)| async move {
+                let tracks = self.playlist_tracks(&id).await?;
+                let covers = distinct_covers(&tracks, wanted);
+                Ok(PlaylistMembership {
+                    tracks: tracks.into_iter().filter_map(|track| track.id).collect(),
+                    covers,
+                    revision: None,
+                })
+            })
+            .buffered(4)
+            .collect()
+            .await
+    }
+
     /// The station seeded by `track_id`, from its start or from `from`, a continuation an
     /// earlier call answered with. The continuation that comes back fetches the next stretch,
     /// and `None` means the provider has no more. A provider that serves a station in one go
@@ -408,6 +515,18 @@ pub trait MusicApi: Send + Sync {
         track_id: &str,
         from: Option<&str>,
     ) -> Result<(Vec<Track>, Option<String>)>;
+
+    /// The radio the provider builds from the whole `seed` collection `id`, paged the way
+    /// `track_radio` is. Only a provider that lists `seed` in [`Capabilities::collection_radio`]
+    /// is asked, and the app blends track radios of the collection's songs for any other.
+    async fn collection_radio(
+        &self,
+        _seed: RadioSeed,
+        _id: &str,
+        _from: Option<&str>,
+    ) -> Result<(Vec<Track>, Option<String>)> {
+        anyhow::bail!("this provider builds no radio from a collection")
+    }
 
     async fn search(&self, query: &str) -> Result<Vec<Track>>;
 
@@ -444,6 +563,15 @@ pub trait MusicApi: Send + Sync {
         }
     }
 
+    /// Optionally delivers successful categories while the combined search is in flight.
+    async fn search_with_preview(
+        &self,
+        query: &str,
+        _preview: tokio::sync::mpsc::Sender<SearchPart>,
+    ) -> Found {
+        self.search_all(query).await
+    }
+
     async fn home(&self) -> Result<HomeFeed> {
         Ok(HomeFeed::default())
     }
@@ -465,6 +593,16 @@ pub trait MusicApi: Send + Sync {
 
     async fn genre(&self, _genre_id: &str) -> Result<GenreDetail> {
         Ok(GenreDetail::default())
+    }
+
+    /// Reads a category, optionally delivering its first ready shelves before the rest.
+    async fn genre_with_preview(
+        &self,
+        id: &str,
+        _title: Option<&str>,
+        _preview: tokio::sync::mpsc::Sender<GenreDetail>,
+    ) -> Result<GenreDetail> {
+        self.genre(id).await
     }
 
     /// A picture for a genre that `genres` listed without one, found with as few requests as
@@ -707,8 +845,16 @@ pub enum PlaybackEvent {
     Ended {
         id: Option<String>,
     },
+    /// The engine went back from `id` to the track before it, as another app of the service
+    /// asked. That track already plays, and the queue steps back to it.
+    SteppedBack {
+        id: Option<String>,
+    },
+    /// Track `id` could not be loaded. `timed_out` says the host it came from never answered in
+    /// time, so the listener can be pointed at their connection rather than at the track.
     Unavailable {
         id: Option<String>,
+        timed_out: bool,
     },
     /// The provider turned the load down for now, as it does under a rate limit, so the same
     /// track may play after a wait.
@@ -745,6 +891,7 @@ impl PlaybackEvent {
             | Self::Length { id, .. }
             | Self::Downloaded { id }
             | Self::Ended { id, .. }
+            | Self::SteppedBack { id }
             | Self::Unavailable { id, .. }
             | Self::Throttled { id } => id.as_deref(),
             Self::Signal { id, .. } => Some(id),
@@ -770,6 +917,11 @@ pub trait Player: Send + Sync {
     /// Takes back what `preload` lined up behind the current track, as when a change of repeat
     /// altered what follows it. An engine that cannot is left as it is.
     fn unline(&self) {}
+
+    /// Names the collection the next `load` or `load_paused_at` plays inside, given only while
+    /// the queue follows that collection's own order. An engine whose service shows its queue
+    /// to the account's other devices plays the track there so they see what comes next.
+    fn within(&self, _collection: Option<&connect::Collection>) {}
     fn play(&self);
     fn pause(&self);
 
@@ -784,6 +936,7 @@ pub trait Player: Send + Sync {
 
     /// Fetches all of a track into the downloads without playing it. The future answers once it
     /// is kept, or why it could not be. A player that cannot download says so at once.
+    /// The caller may build the future outside Tokio and poll it on the I/O runtime.
     /// `progress` follows how much of it has arrived.
     fn download(
         &self,
@@ -894,6 +1047,15 @@ impl Shape {
     }
 }
 
+/// A collection a radio can be started from, the way a track seeds one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RadioSeed {
+    Album,
+    Playlist,
+    Artist,
+}
+
 /// Whether the listener can change what a catalog holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Catalog {
@@ -919,6 +1081,10 @@ pub struct Capabilities {
     pub follow_artists: bool,
     /// A track can seed a station, which is what fills the queue behind it.
     pub radio: bool,
+    /// The collections the provider builds a radio from itself, through
+    /// `MusicApi::collection_radio`. Any other collection's radio is blended from the track
+    /// radios of a few of its songs, so this only picks the better source where `radio` is on.
+    pub collection_radio: &'static [RadioSeed],
     /// Tracks carry a play count worth a column of its own.
     pub playcounts: bool,
     /// The provider keeps sidebar pins of its own, listed by `pin_targets` and changed
@@ -947,9 +1113,8 @@ pub struct Capabilities {
     /// The stream levels the service serves, best first. Empty when there is nothing to choose
     /// between, so the setting stays hidden.
     pub qualities: &'static [Offer],
-    /// For a service that refuses a burst of downloads, the pause between them once it has refused
-    /// one. Such a service downloads one track at a time, with no pause until it first refuses.
-    /// Zero lets downloads run side by side.
+    /// The initial interval between starting downloads, adjusted according to provider responses.
+    /// A nonzero interval limits downloads to one at a time.
     pub download_gap: Duration,
     /// Set when the library's Songs page comes in the order its songs were added but carries
     /// no date for each, saying which end is newest. The page then sorts by Date added through
@@ -959,6 +1124,9 @@ pub struct Capabilities {
     /// The same, for the songs of a playlist the listener owns. Anyone else's playlist keeps
     /// the order its curator gave it.
     pub playlist_arrival: Option<Arrival>,
+    /// A playlist can be made public or private. A service whose playlists have no such setting
+    /// leaves this off, and the menu item that changes it is never shown.
+    pub playlist_visibility: bool,
 }
 
 impl Capabilities {
@@ -969,6 +1137,7 @@ impl Capabilities {
     pub const ALL: Self = Self {
         follow_artists: true,
         radio: true,
+        collection_radio: &[],
         playcounts: true,
         pins: false,
         transcode: false,
@@ -982,12 +1151,14 @@ impl Capabilities {
         download_gap: Duration::ZERO,
         song_arrival: None,
         playlist_arrival: None,
+        playlist_visibility: true,
     };
 
     /// Nothing beyond listing and playing.
     pub const NONE: Self = Self {
         follow_artists: false,
         radio: false,
+        collection_radio: &[],
         playcounts: false,
         pins: false,
         transcode: false,
@@ -1001,6 +1172,7 @@ impl Capabilities {
         download_gap: Duration::ZERO,
         song_arrival: None,
         playlist_arrival: None,
+        playlist_visibility: false,
     };
 }
 
@@ -1094,6 +1266,10 @@ pub enum AccountKind {
     Session,
     /// Profiles inside one account, such as the members of a family plan.
     Profile,
+    /// Servers one account can use.
+    Server,
+    /// Libraries one server has.
+    Library,
 }
 
 /// The accounts a sign-in asks the user to pick from.
@@ -1106,8 +1282,14 @@ pub struct AccountChoices {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SignInPrompt {
     Accounts(AccountChoices),
-    Code { code: String, url: String },
+    Code {
+        code: String,
+        url: String,
+    },
     Url(String),
+    /// A page the provider's sign-in finishes on, which the app shows in a browser window. The
+    /// provider notices the end of the sign-in itself, so nothing is handed back.
+    Window(String),
     Secret,
 }
 
@@ -1126,6 +1308,18 @@ pub struct Page<T> {
 /// carries the error a page broke on, after which nothing more comes. Dropping it stops the
 /// provider fetching.
 pub type Pages<T> = tokio::sync::mpsc::Receiver<Result<Page<T>>>;
+
+/// The next ordered rows of a playlist and its header.
+pub struct PlaylistPreview {
+    pub playlist: Playlist,
+    pub tracks: Vec<Track>,
+}
+
+/// The independently delivered tracks and albums from a shared collection read.
+pub struct SavedCollectionPages {
+    pub tracks: Pages<Track>,
+    pub albums: Pages<Album>,
+}
 
 /// The home feed arriving a lot at a time: every message is the whole feed so far, arranged
 /// the way the provider wants it drawn, so each one can replace the last on the page. The
@@ -1179,28 +1373,55 @@ pub struct Library {
     pub name: Option<String>,
 }
 
+/// The libraries a self-hosted server offers an account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Libraries {
+    pub all: Vec<Library>,
+    /// Whether the server reads several of them together, so an account can be limited to more
+    /// than one. A server that cannot reads only the first library a request names.
+    pub several: bool,
+}
+
 #[async_trait]
 pub trait MusicProvider: Send + Sync {
     fn name(&self) -> &'static str;
+    /// The slug this account goes by in settings, caches and downloads. A provider's further
+    /// accounts carry a suffix that [`credentials::kind`] strips.
     fn slug(&self) -> &'static str;
 
-    /// Whether a stored account can be limited to one library of its server. Only such a
+    /// Whether the user can keep more than one account of this provider, one per server, and
+    /// switch between them.
+    fn keeps_several(&self) -> bool {
+        false
+    }
+    /// An empty account slot of the same provider under a slug no account uses yet, for adding
+    /// another server. Only a provider that keeps several accounts makes one.
+    fn spare(&self) -> Option<Arc<dyn MusicProvider>> {
+        None
+    }
+    /// The further accounts of this provider that have a sign-in kept on disk, each as a provider
+    /// of its own, oldest first. Only the provider's first account answers.
+    fn siblings(&self) -> Vec<Arc<dyn MusicProvider>> {
+        Vec::new()
+    }
+
+    /// Whether a stored account can be limited to some libraries of its server. Only such a
     /// provider answers the other library calls.
     fn has_libraries(&self) -> bool {
         false
     }
-    /// The library the stored account is limited to, or `None` when it reads the whole server.
-    /// It reads what is stored and asks the server nothing.
-    fn library(&self) -> Option<Library> {
-        None
+    /// The libraries the stored account is limited to, empty when it reads the whole server. It
+    /// reads what is stored and asks the server nothing.
+    fn chosen_libraries(&self) -> Vec<Library> {
+        Vec::new()
     }
-    /// Every library the stored account's server offers.
-    async fn libraries(&self) -> Result<Vec<Library>> {
+    /// Every library the stored account's server offers, and whether it reads several at once.
+    async fn libraries(&self) -> Result<Libraries> {
         anyhow::bail!("this provider has no libraries")
     }
-    /// Keeps the library the stored account reads, or the whole server with `None`. It only
-    /// stores the choice, so a live session applies it once it is rebuilt.
-    fn choose_library(&self, _library: Option<Library>) -> Result<()> {
+    /// Keeps the libraries the stored account reads, or the whole server when `libraries` is
+    /// empty. It only stores the choice, so a live session applies it once it is rebuilt.
+    fn choose_libraries(&self, _libraries: Vec<Library>) -> Result<()> {
         anyhow::bail!("this provider has no libraries")
     }
 
@@ -1226,6 +1447,12 @@ pub trait MusicProvider: Send + Sync {
     fn stored_guest(&self) -> bool {
         false
     }
+    /// A short name that tells this account apart from the provider's other accounts without
+    /// giving away where its server is: the server's own name, or the username where the server
+    /// has none. `None` while nothing is stored.
+    fn account_name(&self) -> Option<String> {
+        None
+    }
     fn location(&self) -> Option<String> {
         None
     }
@@ -1234,6 +1461,15 @@ pub trait MusicProvider: Send + Sync {
     /// looking for one.
     fn reach(&self) -> Option<String> {
         None
+    }
+    /// Makes an unauthenticated reachability check using the provider's transport.
+    fn network_probe(&self) -> Option<futures::future::BoxFuture<'static, bool>> {
+        let host = self.reach()?;
+        Some(Box::pin(async move {
+            tokio::net::TcpStream::connect((host.as_str(), 443))
+                .await
+                .is_ok()
+        }))
     }
     /// What a status calls this provider after "listening to". A service answers with its own
     /// name; one that is only the user's own files says what the files are instead.
@@ -1269,6 +1505,21 @@ pub trait MusicProvider: Send + Sync {
         None
     }
     async fn restore(&self) -> Result<Option<ProviderSession>>;
+    /// Scans local folders under a reservation made before the worker was scheduled.
+    async fn scan(
+        &self,
+        paths: Vec<PathBuf>,
+        _ticket: progress::Ticket,
+        thorough: bool,
+    ) -> Result<ProviderSession> {
+        if thorough {
+            self.forget_scan();
+        }
+        let (_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        self.sign_in(SignIn::Path(paths), Arc::new(|_| {}), receiver)
+            .await
+    }
+
     async fn sign_in(
         &self,
         method: SignIn,
@@ -1308,7 +1559,7 @@ pub fn iso_8601_to_epoch(value: Option<&str>) -> Option<i64> {
 /// Keeps playable songs credited to the artist in their supplied order, collapsing repeat
 /// ids and matching titles of similar duration across releases. Remaster labels do not
 /// distinguish songs.
-fn artist_songs(tracks: Vec<Track>, artist_id: &str) -> Vec<Track> {
+pub fn artist_songs(tracks: Vec<Track>, artist_id: &str) -> Vec<Track> {
     let mut kept: HashMap<String, Vec<Duration>> = HashMap::new();
     let mut ids = HashSet::new();
     tracks

@@ -235,9 +235,9 @@ fn blurb(biography: Option<String>) -> SharedString {
         .unwrap_or_else(|| t!("artist-about-fallback"))
 }
 
-/// Apple's biographies mark titles with `<i>` italics. Strips the tags and returns the plain
-/// text with the byte ranges to draw slanted, for `bio_text`. A tag without its partner, or
-/// one this does not know, is dropped rather than shown.
+/// Apple's biographies mark titles with `<i>` italics, in either case. Strips the tags and
+/// returns the plain text with the byte ranges to draw slanted, for `bio_text`. A tag without
+/// its partner, or one this does not know, is dropped rather than shown.
 fn rich(biography: &str) -> (SharedString, Vec<Range<usize>>) {
     let mut plain = String::with_capacity(biography.len());
     let mut italics = Vec::new();
@@ -251,8 +251,8 @@ fn rich(biography: &str) -> (SharedString, Vec<Range<usize>>) {
             break;
         };
         match &after[..=end] {
-            "<i>" => open = Some(plain.len()),
-            "</i>" => {
+            "<i>" | "<I>" => open = Some(plain.len()),
+            "</i>" | "</I>" => {
                 if let Some(start) = open.take()
                     && start < plain.len()
                 {

@@ -35,8 +35,8 @@ use font_kit::{
 use gpui::{
     Bounds, DevicePixels, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
     FontStyle, FontWeight, GlyphId, LineLayout, Pixels, PlatformTextSystem, RenderGlyphParams,
-    Result, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedRun, SharedString, Size, TextRenderingMode,
-    point, px, size, swap_rgba_pa_to_bgra,
+    Result, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph, ShapedRun, SharedString, Size,
+    TextRenderingMode, point, px, size, swap_rgba_pa_to_bgra,
 };
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use pathfinder_geometry::{
@@ -271,10 +271,20 @@ impl AppleTextSystemState {
                     };
                     let font = core_graphics::font::CGFont::from_data_provider(data_provider)
                         .map_err(|()| anyhow!("Could not load an embedded font."))?;
+                    register_for_cascade(&font);
                     let font = font_kit::loaders::core_text::Font::from_core_graphics_font(font);
                     Ok(Handle::from_native(&font))
                 }
-                Cow::Owned(bytes) => Ok(Handle::from_memory(Arc::new(bytes), 0)),
+                Cow::Owned(bytes) => {
+                    let bytes = Arc::new(bytes);
+                    let data_provider =
+                        core_graphics::data_provider::CGDataProvider::from_buffer(bytes.clone());
+                    if let Ok(font) = core_graphics::font::CGFont::from_data_provider(data_provider)
+                    {
+                        register_for_cascade(&font);
+                    }
+                    Ok(Handle::from_memory(bytes, 0))
+                }
             })
             .collect::<Result<Vec<_>>>()?;
         self.memory_source.add_fonts(fonts.into_iter())?;
@@ -486,19 +496,22 @@ impl AppleTextSystemState {
             }
 
             // Move the origin to bottom left and account for scaling, this
-            // makes drawing text consistent with the font-kit's raster_bounds.
+            // makes drawing text consistent with the font-kit's raster_bounds. The glyph's top
+            // sits on the bitmap's top row, so a row added for a vertical variant lies below it.
             cx.translate(
                 -glyph_bounds.origin.x.0 as CGFloat,
-                (glyph_bounds.origin.y.0 + glyph_bounds.size.height.0) as CGFloat,
+                (glyph_bounds.origin.y.0 + bitmap_size.height.0) as CGFloat,
             );
             cx.scale(
                 params.scale_factor as CGFloat,
                 params.scale_factor as CGFloat,
             );
 
-            let subpixel_shift = params
-                .subpixel_variant
-                .map(|v| v as f32 / SUBPIXEL_VARIANTS_X as f32);
+            // CoreGraphics points y up, so a glyph that sits lower on screen shifts down
+            let subpixel_shift = point(
+                params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32,
+                -(params.subpixel_variant.y as f32) / SUBPIXEL_VARIANTS_Y as f32,
+            );
             cx.set_text_drawing_mode(CGTextDrawingMode::CGTextFill);
             cx.set_allows_antialiasing(true);
             cx.set_should_antialias(true);
@@ -545,7 +558,12 @@ impl AppleTextSystemState {
 
         {
             let mut text = text;
-            let mut break_ligature = true;
+            // CoreText merges adjacent runs that end up in equal fonts, including runs of
+            // different fonts that fall back to the same one, so every other run that inserts
+            // text is set a hair larger to keep ligatures from forming across them. The first
+            // run keeps its exact size: SF tracks by its exact point size, and a nudged size
+            // draws wider or narrower than AppKit sets the same text.
+            let mut break_ligature = false;
             for run in font_runs {
                 let text_run;
                 (text_run, text) = text.split_at(run.len);
@@ -576,7 +594,9 @@ impl AppleTextSystemState {
                         &font.native_font().clone_with_font_size(font_size.into()),
                     );
                 }
-                break_ligature = !break_ligature;
+                if length > 0 {
+                    break_ligature = !break_ligature;
+                }
             }
         }
         // Retrieve the glyphs from the shaped line, converting UTF16 offsets to UTF8 offsets.
@@ -772,10 +792,40 @@ mod lenient_font_attributes {
     }
 }
 
+/// Registers an app-supplied font with CoreText for this process. CoreText resolves a cascade list
+/// by family name among registered fonts only, so without this an embedded font could never serve
+/// as another font's fallback. A font whose name is already registered, such as one the user also
+/// installed, is logged and left to the installed copy.
+fn register_for_cascade(font: &core_graphics::font::CGFont) {
+    use core_foundation::error::{CFError, CFErrorRef};
+    use foreign_types::ForeignType as _;
+
+    #[link(name = "CoreText", kind = "framework")]
+    unsafe extern "C" {
+        fn CTFontManagerRegisterGraphicsFont(
+            font: core_graphics::sys::CGFontRef,
+            error: *mut CFErrorRef,
+        ) -> bool;
+    }
+
+    let mut error: CFErrorRef = std::ptr::null_mut();
+    let registered = unsafe { CTFontManagerRegisterGraphicsFont(font.as_ptr(), &mut error) };
+    if !registered && !error.is_null() {
+        let error = unsafe { CFError::wrap_under_create_rule(error) };
+        log::debug!(
+            "cannot register {:?} for font fallback: {}",
+            font.postscript_name(),
+            error.description()
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::AppleTextSystem;
-    use gpui::{FontFallbacks, FontFeatures, FontRun, GlyphId, PlatformTextSystem, font, px};
+    use gpui::{
+        FontFallbacks, FontFeatures, FontId, FontRun, GlyphId, PlatformTextSystem, font, px,
+    };
     use std::sync::Arc;
 
     #[test]
@@ -800,6 +850,133 @@ mod tests {
         );
         assert_eq!(layout.len, 6);
         assert!(!layout.runs.is_empty());
+    }
+
+    #[test]
+    fn test_layout_line_sets_a_lone_run_at_its_exact_size() {
+        use core_foundation::attributed_string::CFMutableAttributedString;
+        use core_foundation::base::{CFRange, TCFType};
+        use core_foundation::string::CFString;
+        use core_text::line::CTLine;
+        use core_text::string_attributes::kCTFontAttributeName;
+
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font(".SystemUIFont")).unwrap();
+        let text = "Hamburgefonstiv 0123 Wafer";
+        let bom = "\u{feff}";
+        let with_bom = format!("{bom}{text}");
+        for size in [11., 17., 22.] {
+            let exact = fonts.0.read().fonts[font_id.0]
+                .native_font()
+                .clone_with_font_size(size as f64);
+            let mut string = CFMutableAttributedString::new();
+            string.replace_str(&CFString::new(text), CFRange::init(0, 0));
+            let range = CFRange::init(0, string.char_len());
+            unsafe { string.set_attribute(range, kCTFontAttributeName, &exact) };
+            let line = CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+            let width = line.get_typographic_bounds().width as f32;
+
+            let layout = fonts.layout_line(
+                text,
+                px(size),
+                &[FontRun {
+                    font_id,
+                    len: text.len(),
+                    letter_spacing: Default::default(),
+                }],
+            );
+            assert_eq!(f32::from(layout.width), width, "{size} px");
+
+            // replace_str drops a leading BOM, so its run must not count as the previous run.
+            let layout = fonts.layout_line(
+                &with_bom,
+                px(size),
+                &[
+                    FontRun {
+                        font_id,
+                        len: bom.len(),
+                        letter_spacing: Default::default(),
+                    },
+                    FontRun {
+                        font_id,
+                        len: text.len(),
+                        letter_spacing: Default::default(),
+                    },
+                ],
+            );
+            assert_eq!(f32::from(layout.width), width, "{size} px after a BOM run");
+        }
+    }
+
+    #[test]
+    fn test_layout_line_breaks_ligatures_between_runs() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![
+                include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf")
+                    .as_slice()
+                    .into(),
+            ])
+            .unwrap();
+        let glyphs = |text: &str, runs: &[(FontId, usize)]| -> Vec<GlyphId> {
+            let runs = runs
+                .iter()
+                .map(|&(font_id, len)| FontRun {
+                    font_id,
+                    len,
+                    letter_spacing: Default::default(),
+                })
+                .collect::<Vec<_>>();
+            fonts
+                .layout_line(text, px(16.), &runs)
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.id))
+                .collect()
+        };
+
+        let lilex = fonts.font_id(&font("Lilex")).unwrap();
+        let gt = glyphs(">", &[(lilex, 1)])[0];
+        assert_ne!(glyphs(">>>", &[(lilex, 3)]), vec![gt; 3], ">>> as one run");
+        assert_eq!(
+            glyphs(">>>", &[(lilex, 1), (lilex, 1), (lilex, 1)]),
+            vec![gt; 3]
+        );
+        let mut split = glyphs(">>", &[(lilex, 2)]);
+        split.push(gt);
+        assert_eq!(glyphs(">>>", &[(lilex, 2), (lilex, 1)]), split);
+        let mut split = vec![gt];
+        split.extend(glyphs(">>", &[(lilex, 2)]));
+        assert_eq!(glyphs(">>>", &[(lilex, 1), (lilex, 2)]), split);
+
+        // Distinct font ids that resolve to the same font.
+        let zed_mono = fonts.font_id(&font(".ZedMono")).unwrap();
+        let mut no_fallbacks = font("Lilex");
+        no_fallbacks.fallbacks = Some(FontFallbacks(Arc::new(Vec::new())));
+        let no_fallbacks = fonts.font_id(&no_fallbacks).unwrap();
+        for other in [zed_mono, no_fallbacks] {
+            assert_ne!(lilex, other);
+            assert_eq!(
+                glyphs(">>>", &[(lilex, 1), (other, 1), (lilex, 1)]),
+                vec![gt; 3]
+            );
+        }
+
+        // Empty runs between two runs of one font.
+        let times = fonts.font_id(&font("Times")).unwrap();
+        let helvetica = fonts.font_id(&font("Helvetica")).unwrap();
+        let system = fonts.font_id(&font(".SystemUIFont")).unwrap();
+        let mut split = glyphs("f", &[(times, 1)]);
+        split.extend(glyphs("i", &[(times, 1)]));
+        assert_ne!(glyphs("fi", &[(times, 2)]), split, "fi as one run");
+        assert_eq!(
+            glyphs("fi", &[(times, 1), (helvetica, 0), (system, 0), (times, 1)]),
+            split
+        );
+
+        // Runs of different fonts that both fall back to Geeza Pro for Arabic.
+        assert_eq!(glyphs("لا", &[(helvetica, 4)]).len(), 1, "لا as one run");
+        assert_eq!(glyphs("لا", &[(helvetica, 2), (times, 2)]).len(), 2);
     }
 
     #[test]

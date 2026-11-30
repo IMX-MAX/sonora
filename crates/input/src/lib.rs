@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use gpui::{KeyBinding, actions};
+use gpui::{App, KeyBinding, actions};
 use ui::{
     Activate, Backspace, BackspaceToStart, BackspaceWord, Copy, Cut, Delete, DeleteToEnd,
     DeleteWord, Deselect, Dismiss, End, FORM_CONTEXT, Home, INPUT_CONTEXT, Left, MENU_CONTEXT,
@@ -64,6 +64,9 @@ pub const WORKSPACE_CONTEXT: &str = "Workspace";
 pub const COVER_VIEWER_CONTEXT: &str = "CoverViewer";
 pub const SEARCH_CONTEXT: &str = "Search";
 pub const POWERBAR_CONTEXT: &str = "Powerbar";
+/// The context of an open list of checkboxes, where Space ticks the row under the cursor and
+/// Enter keeps what is ticked.
+pub const CHECKLIST_CONTEXT: &str = "Checklist";
 
 /// Every key binding, in precedence order: GPUI prefers the deepest matching context and,
 /// within one, the binding registered last, so the macOS set at the end overrides the shared one.
@@ -72,8 +75,8 @@ pub const POWERBAR_CONTEXT: &str = "Powerbar";
 /// tries the next binding, which is how the arrow keys reach the volume and seek shortcuts.
 /// `overrides` holds the keys the user chose for shortcuts under Settings, Keybinds, by
 /// shortcut id. A shortcut missing from it keeps its defaults, and an empty list unbinds it.
-pub fn bindings(overrides: &BTreeMap<String, Vec<String>>) -> Vec<KeyBinding> {
-    let mut bindings = shortcuts::bindings(overrides);
+pub fn bindings(overrides: &BTreeMap<String, Vec<String>>, cx: &App) -> Vec<KeyBinding> {
+    let mut bindings = shortcuts::bindings(overrides, cx);
     bindings.extend(shared());
     if cfg!(target_os = "macos") {
         bindings.extend(macos());
@@ -173,6 +176,8 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("escape", Dismiss, form),
         KeyBinding::new("tab", NextField, form),
         KeyBinding::new("shift-tab", PreviousField, form),
+        KeyBinding::new("space", Activate, Some(CHECKLIST_CONTEXT)),
+        KeyBinding::new("enter", Submit, Some(CHECKLIST_CONTEXT)),
         KeyBinding::new("+", ZoomIn, Some(COVER_VIEWER_CONTEXT)),
         KeyBinding::new("=", ZoomIn, Some(COVER_VIEWER_CONTEXT)),
         KeyBinding::new("-", ZoomOut, Some(COVER_VIEWER_CONTEXT)),

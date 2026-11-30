@@ -36,14 +36,14 @@ mod shader_compilation {
             ("backdrop", true),
             ("backdrop_punch", false),
             ("gaussian", true),
-            ("kawase_down", true),
-            ("kawase_up", false),
+            ("pyramid_down", true),
+            ("pyramid_up", false),
             ("blit", true),
             ("mask", true),
             ("quad", true),
+            ("opaque_quad", true),
             ("shadow", true),
-            ("path_rasterization", true),
-            ("path_sprite", true),
+            ("path_tile", true),
             ("underline", true),
             ("monochrome_sprite", true),
             ("subpixel_sprite", true),
@@ -60,19 +60,6 @@ mod shader_compilation {
             compile_shader_for_module(
                 module,
                 has_vertex,
-                &out_dir,
-                &fxc_path,
-                shader_path.to_str().unwrap(),
-                &rust_binding_path,
-            );
-        }
-
-        {
-            let shader_path = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
-                .join("src/color_text_raster.hlsl");
-            compile_shader_for_module(
-                "emoji_rasterization",
-                true,
                 &out_dir,
                 &fxc_path,
                 shader_path.to_str().unwrap(),

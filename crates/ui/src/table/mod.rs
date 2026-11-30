@@ -10,7 +10,7 @@ use gpui::{
     AbsoluteLength, AnyElement, App, Context, Corners, Div, DragMoveEvent, Empty, Entity,
     EventEmitter, FocusHandle, Focusable, Global, Interactivity, MouseButton, MouseDownEvent,
     MouseUpEvent, Pixels, Point, ScrollHandle, SharedString, Stateful, StyleRefinement, TextAlign,
-    Window, actions, div, point, px, svg,
+    Window, actions, div, point, px, rems, svg,
 };
 
 use i18n::t;
@@ -20,7 +20,7 @@ use crate::drag::{Edge, drop_gap, drop_marker};
 use crate::filters::FilterChange;
 use crate::glass::{bar_surface, blurring, popover_surface};
 use crate::menu::{Menu, MenuItem};
-use crate::metrics::{snapped, text_width};
+use crate::metrics::{Metrics, Text, snapped, text_width};
 use crate::motion::Glowing as _;
 use crate::pin::{DraggedPin, Pin, Pinnable, Spot};
 use crate::popup::Popup;
@@ -53,13 +53,25 @@ const GRIP: Pixels = px(9.);
 /// from behind the head is already drawn rather than popping in as the head lifts.
 const OVERSCAN: usize = 2;
 const OVERSCAN_ABOVE: usize = 1;
-/// How tall a skeleton bar stands against its row.
+/// How tall a skeleton bar stands against a single-line row.
 const SKELETON_BAR: f32 = 0.3;
+/// How much of its text line a skeleton bar fills when the cell stacks two lines.
+const SKELETON_LINE: f32 = 0.8;
+/// How far the bar for the folded line under a title reaches against the title's bar.
+const SKELETON_UNDER: f32 = 0.6;
 /// How far a skeleton bar reaches across its cell, stepped by row and column so the column
 /// edges do not line up into a grid.
 const SKELETON_REACH: [f32; 5] = [0.6, 0.85, 0.45, 0.7, 0.55];
+/// The widest a skeleton bar's cell counts as, in body text ems, so a bar in a wide column stays
+/// about as long as the text that will replace it.
+const SKELETON_TEXT: f32 = 16.;
 
 pub const ROW_GROUP: &str = "table-row";
+/// The line height, in ems, of a title and of the folded line under it, tighter than body text
+/// so the two read as one entry.
+pub const STACKED_LEADING: f32 = 1.1;
+/// The rule under a row, which its own height includes.
+const ROW_RULE: Pixels = px(1.);
 /// The list a row dragged within its own table names, so a drop on another row can tell it
 /// from a pin dragged in from elsewhere.
 const ROWS: &str = "table-rows";
@@ -80,10 +92,16 @@ pub enum RowMoves {
 pub struct Cell<F> {
     pub field: F,
     pub width: Pixels,
+    /// The height a drawn row's cells fill, without the rule under the row.
     pub height: Pixels,
     pub align: TextAlign,
     pub display: usize,
     pub row: usize,
+    /// The folded column this cell draws on a second line under its own value.
+    pub carries: Option<F>,
+    /// Whether the row folds a column under its title, so a text column can step down a size and
+    /// let the title lead.
+    pub stacked: bool,
 }
 
 impl<F> Cell<F> {
@@ -207,6 +225,12 @@ pub trait TableSource: 'static {
         false
     }
 
+    /// Whether every row stands as tall as a stacked one, even when no column folded under the
+    /// title, so a row that names more under its title fits like its neighbours.
+    fn tall(&self) -> bool {
+        false
+    }
+
     /// The skeleton rows to draw while the source has no rows yet, so the page keeps the
     /// height it is about to have. A loading source fills the viewport by default, and `None`
     /// leaves the table empty while it waits.
@@ -237,6 +261,9 @@ pub struct TableDelegate<S: TableSource> {
     sort: Option<(S::Field, Sort)>,
     query: String,
     order: Vec<usize>,
+    /// The most rows the table shows, counted after sorting so a shorter list is the head of
+    /// the longer one in the same order.
+    limit: Option<usize>,
     revision: u64,
     locked: Option<&'static [&'static str]>,
 }
@@ -266,6 +293,7 @@ impl<S: TableSource> TableDelegate<S> {
             sort: None,
             query: String::new(),
             order: Vec::new(),
+            limit: None,
             revision: 0,
             locked: None,
         };
@@ -428,11 +456,27 @@ impl<S: TableSource> TableDelegate<S> {
         self.order.len()
     }
 
+    /// The fields the rows show, a folded one included, since it still draws under the title.
     fn visible(&self) -> Vec<S::Field> {
         self.columns
             .iter()
-            .map(|column| column.spec.field)
+            .flat_map(|column| {
+                [
+                    Some(column.spec.field),
+                    column.carries.map(|spec| spec.field),
+                ]
+            })
+            .flatten()
             .collect()
+    }
+
+    /// How tall a row stands, a little taller once a column folded under the title or the source
+    /// asks for tall rows.
+    fn row_height(&self, metrics: Metrics) -> Pixels {
+        match self.stacked() || self.source.tall() {
+            true => metrics.table_stack,
+            false => metrics.table_row,
+        }
     }
 
     fn relayout(&mut self, cx: &App) {
@@ -486,6 +530,15 @@ impl<S: TableSource> TableDelegate<S> {
                 .find(|spec| spec.key == sorting.column)?;
             Some((column.field, sorting.order))
         });
+        self.reorder(cx);
+    }
+
+    /// Caps the rows at `limit` after sorting and filtering, or shows them all for `None`.
+    pub fn set_limit(&mut self, limit: Option<usize>, cx: &App) {
+        if self.limit == limit {
+            return;
+        }
+        self.limit = limit;
         self.reorder(cx);
     }
 
@@ -587,6 +640,9 @@ impl<S: TableSource> TableDelegate<S> {
                 Sort::Descending => order.sort_by(|&a, &b| self.source.compare(field, b, a, cx)),
             }
         }
+        if let Some(limit) = self.limit {
+            order.truncate(limit);
+        }
 
         self.order = order;
         self.revision = self.revision.wrapping_add(1);
@@ -607,6 +663,11 @@ impl<S: TableSource> TableDelegate<S> {
         if self.anchor.is_some_and(|row| !self.marked.contains(&row)) {
             self.anchor = self.selected;
         }
+    }
+
+    /// Whether a column folded under the title, which makes every row two lines tall.
+    fn stacked(&self) -> bool {
+        self.columns.iter().any(|column| column.carries.is_some())
     }
 
     fn inner_width(&self, col_ix: usize) -> Pixels {
@@ -752,6 +813,8 @@ pub struct TableState<S: TableSource> {
     delegate: TableDelegate<S>,
     viewport: Viewport,
     corners: Corners<Pixels>,
+    /// The corners the head rounds while it sits against the top of the viewport.
+    stuck: Corners<Pixels>,
     focus: FocusHandle,
     scroll: Option<ScrollHandle>,
     context_menu: Option<OpenMenu>,
@@ -776,6 +839,7 @@ impl<S: TableSource> TableState<S> {
             delegate,
             viewport: Viewport::default(),
             corners: Corners::default(),
+            stuck: Corners::default(),
             focus: cx.focus_handle(),
             scroll: None,
             context_menu: None,
@@ -971,7 +1035,7 @@ impl<S: TableSource> TableState<S> {
         };
 
         let metrics = cx.theme().metrics;
-        let row = snapped(metrics.row, window);
+        let row = snapped(self.delegate.row_height(metrics), window);
         let head = snapped(metrics.header, window);
         let top = head + row * display as f32;
         let above = self.viewport.top + head;
@@ -1018,7 +1082,8 @@ impl<S: TableSource> TableState<S> {
         let theme = cx.theme();
         let first = self.viewport.first(head, row_height);
         let last = (first + self.viewport.rows(row_height)).min(count);
-        let bar = row_height * SKELETON_BAR;
+        let bar = theme.metrics.table_row * SKELETON_BAR;
+        let text = theme.text(Text::Body) * SKELETON_TEXT;
 
         (first..last)
             .map(|display| {
@@ -1040,12 +1105,14 @@ impl<S: TableSource> TableState<S> {
                             .enumerate()
                             .map(|(ix, column)| {
                                 let inner = self.delegate.inner_width(ix);
-                                let skeleton = match column.spec.width {
-                                    Width::Thumb => Skeleton::new().size(theme.metrics.thumb),
-                                    _ => Skeleton::new()
-                                        .w(inner
-                                            * SKELETON_REACH[(display + ix) % SKELETON_REACH.len()])
-                                        .h(bar),
+                                let reach = inner.min(text)
+                                    * SKELETON_REACH[(display + ix) % SKELETON_REACH.len()];
+                                let skeleton = match (column.spec.width, column.carries) {
+                                    (Width::Thumb, _) => Skeleton::new()
+                                        .size(theme.metrics.table_thumb)
+                                        .into_any_element(),
+                                    (_, Some(_)) => stacked_skeleton(reach, cx),
+                                    _ => Skeleton::new().w(reach).h(bar).into_any_element(),
                                 };
                                 div()
                                     .w(inner + PADDING * 2.)
@@ -1130,6 +1197,7 @@ impl<S: TableSource> TableState<S> {
                 spec: column.spec,
                 width: *width,
                 floor: column.floor,
+                carries: column.carries,
             })
             .collect();
         let Some(widths) = stretch(&anchor, resize.column, to - resize.origin.get()) else {
@@ -1264,7 +1332,7 @@ impl<S: TableSource> TableState<S> {
             .when_else(
                 blurring(cx),
                 // The menu material is nearly opaque, so a see-through window takes the
-                // player bar's thin fill instead and the head stays as clear as the page.
+                // player bar's surface instead and the head stays as clear as the page.
                 |this| match theme.transparent {
                     true => bar_surface(this, cx),
                     false => popover_surface(this, cx),
@@ -1430,18 +1498,28 @@ impl<S: TableSource> TableState<S> {
             .map(|display| {
                 let row = self.delegate.row(display);
                 let tail = display + 1 == count;
+                let ruled = !tail || bottom == Pixels::ZERO;
+                // A ruled row keeps its last pixel for the rule, so its cells centre their text
+                // on what is left above it.
+                let inner = match ruled {
+                    true => row_height - ROW_RULE,
+                    false => row_height,
+                };
                 let selected = marked.contains(&row);
                 let playing = self.delegate.source.playing(row, cx);
+                let stacked = self.delegate.stacked();
                 let cells: Vec<AnyElement> = (0..self.delegate.columns.len())
                     .map(|ix| {
                         let column = &self.delegate.columns[ix];
                         let cell = Cell {
                             field: column.spec.field,
                             width: self.delegate.inner_width(ix),
-                            height: row_height,
+                            height: inner,
                             align: column.spec.align,
                             display,
                             row,
+                            carries: column.carries.map(|spec| spec.field),
+                            stacked,
                         };
                         self.delegate.source.cell(cell, cx)
                     })
@@ -1470,7 +1548,7 @@ impl<S: TableSource> TableState<S> {
                         this.rounded_bl(self.corners.bottom_left)
                             .rounded_br(self.corners.bottom_right)
                     })
-                    .when(!tail || bottom == Pixels::ZERO, |this| {
+                    .when(ruled, |this| {
                         this.border_b_1().border_color(theme.table_row_border)
                     })
                     .when(playing, |this| this.bg(theme.muted))
@@ -1501,7 +1579,7 @@ impl<S: TableSource> TableState<S> {
                             this.delegate.pick(
                                 row,
                                 event.modifiers.shift,
-                                event.modifiers.secondary() && !event.modifiers.shift,
+                                event.modifiers.secondary(cx) && !event.modifiers.shift,
                             );
                             if event.click_count >= 2 {
                                 cx.emit(TableEvent::DoubleClicked(display));
@@ -1585,6 +1663,8 @@ impl<S: TableSource> TableState<S> {
                     align: column.spec.align,
                     display,
                     row,
+                    carries: None,
+                    stacked: false,
                 };
                 cells.push(self.delegate.source.cell(cell, cx));
             }
@@ -1638,6 +1718,15 @@ fn unpinned(corners: Corners<Pixels>, pinned: Pixels) -> Corners<Pixels> {
     }
 }
 
+/// Takes the rounder of each top corner of `a` and `b`.
+fn rounder(a: Corners<Pixels>, b: Corners<Pixels>) -> Corners<Pixels> {
+    Corners {
+        top_left: a.top_left.max(b.top_left),
+        top_right: a.top_right.max(b.top_right),
+        ..Corners::default()
+    }
+}
+
 fn radii(style: &StyleRefinement, rem: Pixels) -> Corners<Pixels> {
     let resolve = |length: Option<AbsoluteLength>| {
         length
@@ -1654,6 +1743,36 @@ fn radii(style: &StyleRefinement, rem: Pixels) -> Corners<Pixels> {
     }
 }
 
+/// A loading stand-in for a title with a folded line under it: two bars in lines as tall as the
+/// real ones, so the bars sit where the text will land.
+fn stacked_skeleton(reach: Pixels, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let under = theme.text(Text::Small) * STACKED_LEADING;
+    let line = |height: AbsoluteLength, bar: AbsoluteLength, width: Pixels| {
+        div()
+            .h(height)
+            .flex()
+            .items_center()
+            .child(Skeleton::new().w(width).h(bar))
+    };
+    div()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap_1p5()
+        .child(line(
+            rems(STACKED_LEADING).into(),
+            rems(STACKED_LEADING * SKELETON_LINE).into(),
+            reach,
+        ))
+        .child(line(
+            under.into(),
+            (under * SKELETON_LINE).into(),
+            reach * SKELETON_UNDER,
+        ))
+        .into_any_element()
+}
+
 fn sort_icon(direction: Option<Sort>) -> &'static str {
     match direction {
         Some(Sort::Ascending) => "icons/chevron-up.svg",
@@ -1667,12 +1786,17 @@ impl<S: TableSource> Render for TableState<S> {
         self.delegate.measure(window, cx);
 
         let metrics = cx.theme().metrics;
-        let row = snapped(metrics.row, window);
+        let row = snapped(self.delegate.row_height(metrics), window);
         let head = snapped(metrics.header, window);
         let placeholders = self.placeholders(row, cx);
         let height = self.height(head, row, self.delegate.row_count().max(placeholders));
         let pinned = snapped(self.viewport.top.clamp(Pixels::ZERO, height - head), window);
-        let top = unpinned(self.corners, pinned);
+        // The head takes the page's corners only once it sticks to the top of the viewport,
+        // since anywhere lower it sits square in the middle of the page.
+        let top = match self.viewport.top > Pixels::ZERO {
+            true => rounder(unpinned(self.corners, pinned), self.stuck),
+            false => unpinned(self.corners, pinned),
+        };
         // With Blur UI on the rows pass behind the head and it frosts them, in the material of a
         // context menu on an opaque window and the player bar's thin glass on a see-through one.
         // Without it nothing passes behind the head, so it needs nothing behind it
@@ -1681,8 +1805,10 @@ impl<S: TableSource> Render for TableState<S> {
         // head's own alpha has always been mixed against.
         let frosted = blurring(cx);
         let backdrop = (!frosted && !cx.theme().transparent).then(|| cx.theme().background);
+        // A content mask is a plain rectangle, so rows frosted behind a rounded head would show
+        // past its curve. They pass behind it only below the band its corners round across.
         let masked = match frosted {
-            true => pinned,
+            true => pinned + top.top_left.max(top.top_right).min(head),
             false => pinned + head,
         };
         let column_menu = self.column_menu.map(|at| self.column_menu(at, cx));
@@ -1785,6 +1911,16 @@ impl<S: TableSource> Render for TableState<S> {
 pub struct Table<S: TableSource> {
     base: Div,
     state: Entity<TableState<S>>,
+    stuck: Corners<Pixels>,
+}
+
+impl<S: TableSource> Table<S> {
+    /// Rounds the head's top corners while it is stuck to the top of the viewport, for a
+    /// table that fills a page whose own top corners are rounded.
+    pub fn stuck_corners(mut self, corners: Corners<Pixels>) -> Self {
+        self.stuck = corners;
+        self
+    }
 }
 
 impl<S: TableSource> Styled for Table<S> {
@@ -1802,7 +1938,11 @@ impl<S: TableSource> InteractiveElement for Table<S> {
 impl<S: TableSource> RenderOnce for Table<S> {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let corners = radii(self.base.style(), window.rem_size());
-        self.state.update(cx, |state, _| state.corners = corners);
+        let stuck = self.stuck;
+        self.state.update(cx, |state, _| {
+            state.corners = corners;
+            state.stuck = stuck;
+        });
 
         self.base.child(self.state)
     }
@@ -1812,6 +1952,7 @@ pub fn table<S: TableSource>(state: &Entity<TableState<S>>) -> Table<S> {
     Table {
         base: div(),
         state: state.clone(),
+        stuck: Corners::default(),
     }
 }
 
