@@ -616,12 +616,15 @@ impl Render for Powerbar {
             .w(width)
             .when(frosted, |this| {
                 this.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(radius)
-                        .backdrop_blur(FROST)
-                        .opacity(fade * fade),
+                    ui::pane(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(radius)
+                            .backdrop_blur(FROST),
+                        cx,
+                    )
+                    .opacity(fade * fade),
                 )
             })
             .child(panel);

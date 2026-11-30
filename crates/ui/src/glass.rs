@@ -25,12 +25,30 @@ const LENS_RIM: Pixels = px(14.);
 const LENS_LIGHT: f32 = 0.55;
 const LENS_BLUR: Pixels = px(5.);
 const LENS_SATURATION: f32 = 1.5;
-const LENS_FILL: f32 = 0.35;
+/// The fill of the glass at its most solid and at its clearest, between which the clarity
+/// setting picks, and the clarity a fresh install starts at.
+const LENS_FILL_DENSE: f32 = 0.9;
+const LENS_FILL_CLEAR: f32 = 0.04;
+pub const GLASS_CLARITY: f32 = 0.65;
 
 /// Whether frosted surfaces are drawn as thick glass: a thin blur that the rim bends like the
 /// edge of a lens, with a line of light along it. It only shows where `blurring` does.
 pub fn glassy(cx: &App) -> bool {
     cx.theme().glass && cx.theme().blur
+}
+
+/// How much of the popover colour the glass keeps over what it bends, by the clarity setting.
+fn lens_fill(cx: &App) -> f32 {
+    LENS_FILL_DENSE + (LENS_FILL_CLEAR - LENS_FILL_DENSE) * cx.theme().glass_clarity
+}
+
+/// Draws the backdrop an element blurs as thick glass when the glass look is on, and leaves
+/// it as it is otherwise. For a frost that sits under a panel of its own.
+pub fn pane<E: Styled>(element: E, cx: &App) -> E {
+    match glassy(cx) {
+        true => lens(element),
+        false => element,
+    }
 }
 
 /// Turns an element that already blurs its backdrop into a pane of thick glass.
@@ -70,7 +88,7 @@ pub fn glass<E: Styled>(element: E, cx: &App) -> E {
 pub fn popover_fill(cx: &App) -> Hsla {
     let theme = cx.theme();
     match blurring(cx) {
-        true if glassy(cx) => theme.popover.opacity(LENS_FILL),
+        true if glassy(cx) => theme.popover.opacity(lens_fill(cx)),
         true => theme.popover.opacity(POPOVER_FILL),
         false => theme.popover,
     }
@@ -97,7 +115,7 @@ pub fn popover_surface<E: Styled>(element: E, cx: &App) -> E {
 pub fn bar_surface<E: Styled>(element: E, cx: &App) -> E {
     let theme = cx.theme();
     match glassy(cx) {
-        true => lens(element).backdrop_tint(theme.popover.opacity(theme.opacity), LENS_FILL),
+        true => lens(element).backdrop_tint(theme.popover.opacity(theme.opacity), lens_fill(cx)),
         false => element
             .backdrop_blur(BAR_BLUR)
             .backdrop_saturate(BAR_SATURATION)

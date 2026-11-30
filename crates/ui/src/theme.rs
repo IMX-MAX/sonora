@@ -132,6 +132,8 @@ pub struct Look {
     pub blur_window: bool,
     /// Whether frosted surfaces are drawn as thick glass. See `ui::glassy`.
     pub glass: bool,
+    /// How see-through that glass is, from 0 for nearly solid to 1 for nearly clear.
+    pub glass_clarity: f32,
     pub tint: Option<Hsla>,
     pub tint_secondary: Option<Hsla>,
 }
@@ -474,6 +476,8 @@ pub struct Theme {
     pub blur_window: bool,
     /// Whether frosted surfaces are drawn as thick glass. See `ui::glassy`.
     pub glass: bool,
+    /// How see-through that glass is, from 0 for nearly solid to 1 for nearly clear.
+    pub glass_clarity: f32,
     pub tint: Option<Hsla>,
     /// The cover's runner-up hue, carried beside the lead tint for two-colour
     /// surfaces like the fullscreen ambient background. The selection itself stays single.
@@ -534,6 +538,7 @@ impl Theme {
             blur: false,
             blur_window: false,
             glass: false,
+            glass_clarity: crate::GLASS_CLARITY,
             tint: None,
             tint_secondary: None,
         }
@@ -583,6 +588,7 @@ impl Theme {
             blur: false,
             blur_window: false,
             glass: false,
+            glass_clarity: crate::GLASS_CLARITY,
             tint: None,
             tint_secondary: None,
         }
@@ -914,6 +920,7 @@ impl Theme {
         theme.blur = look.blur;
         theme.blur_window = look.blur_window;
         theme.glass = look.glass;
+        theme.glass_clarity = look.glass_clarity.clamp(0., 1.);
         theme.tint = look.tint;
         theme.tint_secondary = look.tint_secondary;
         theme
@@ -1108,6 +1115,7 @@ mod tests {
             blur: false,
             blur_window: false,
             glass: false,
+            glass_clarity: crate::GLASS_CLARITY,
             tint: Some(TINT),
             tint_secondary: None,
         };

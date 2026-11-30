@@ -728,6 +728,8 @@ struct Appearance {
     blur_window: bool,
     /// Whether frosted surfaces are drawn as thick glass.
     glass: bool,
+    /// How see-through that glass is, from 0 to 1.
+    glass_clarity: f32,
     font_size: f32,
     transparent: bool,
     transparency: f32,
@@ -1068,6 +1070,7 @@ impl Default for Appearance {
             blur: true,
             blur_window: true,
             glass: false,
+            glass_clarity: ui::GLASS_CLARITY,
             font_size: DEFAULT_FONT_SIZE,
             transparent: false,
             transparency: ui::BACKDROP_TRANSPARENCY,
@@ -1773,6 +1776,7 @@ impl AppSettings {
             blur: self.blur(),
             blur_window: self.blur_window(),
             glass: self.glass(),
+            glass_clarity: self.glass_clarity(),
             tint: None,
             tint_secondary: None,
         }
@@ -2749,6 +2753,16 @@ impl AppSettings {
 
     pub fn set_blur(&mut self, blur: bool, cx: &mut Context<Self>) {
         self.values.appearance.blur = blur;
+        self.schedule_save(cx);
+    }
+
+    /// How see-through the glass is, from 0 for nearly solid to 1 for nearly clear.
+    pub fn glass_clarity(&self) -> f32 {
+        self.values.appearance.glass_clarity.clamp(0., 1.)
+    }
+
+    pub fn set_glass_clarity(&mut self, clarity: f32, cx: &mut Context<Self>) {
+        self.values.appearance.glass_clarity = clarity.clamp(0., 1.);
         self.schedule_save(cx);
     }
 

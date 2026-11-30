@@ -145,6 +145,7 @@ fn main() {
                     blur: false,
                     blur_window: false,
                     glass: false,
+                    glass_clarity: ui::GLASS_CLARITY,
                     tint: None,
                     tint_secondary: None,
                 },

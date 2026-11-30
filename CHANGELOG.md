@@ -9,7 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- A Liquid glass switch in Appearance draws the player bar, menus and floating controls as thick glass that bends and lights what is under it.
+- A Liquid glass switch in Appearance draws the player bar, quick search, menus and floating controls as thick glass that bends and lights what is under it, with a slider for how see-through it is.
 - Deezer artist pages show the artist's biography.
 - On Android, presses answer with a short haptic tick, which Settings can turn off.
 - The about dialog of an artist opens with their picture across the top.

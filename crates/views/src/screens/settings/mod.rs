@@ -88,6 +88,7 @@ enum Slot {
     Theme,
     Adaptive,
     Glass,
+    GlassClarity,
     CommunityThemes,
     Icons,
     Corners,
@@ -290,6 +291,7 @@ pub struct SettingsView {
     /// The column width, text size and rounding the cached heights were measured for.
     geometry: Option<(Pixels, Pixels, Pixels)>,
     opacity: ScrubberState,
+    glass_clarity: ScrubberState,
     sleep: ScrubberState,
     pending_sleep: Option<Option<Sleep>>,
     cache: ScrubberState,
@@ -529,6 +531,7 @@ impl SettingsView {
             layout_revision: 0,
             geometry: None,
             opacity: ScrubberState::new("opacity"),
+            glass_clarity: ScrubberState::new("glass-clarity"),
             sleep: ScrubberState::new("sleep"),
             pending_sleep: None,
             cache: ScrubberState::new("cache-size"),
@@ -1023,6 +1026,10 @@ impl SettingsView {
             Slot::Theme => (t!("settings-theme"), t!("settings-theme-detail")),
             Slot::Adaptive => (t!("settings-adaptive"), t!("settings-adaptive-detail")),
             Slot::Glass => (t!("settings-glass"), t!("settings-glass-detail")),
+            Slot::GlassClarity => (
+                t!("settings-glass-clarity"),
+                t!("settings-glass-clarity-detail"),
+            ),
             Slot::CommunityThemes => (
                 t!("settings-theme-explore"),
                 t!("settings-theme-explore-detail"),
@@ -1341,6 +1348,7 @@ impl SettingsView {
             Slot::Theme | Slot::Icons | Slot::Corners => div().into_any_element(),
             Slot::Adaptive => self.adaptive_row(cx),
             Slot::Glass => self.glass_row(cx),
+            Slot::GlassClarity => self.glass_clarity_row(cx),
             Slot::CommunityThemes => self.community_themes_row(cx),
             Slot::Ambient => self.ambient_row(cx),
             Slot::Visualizer => self.visualizer_row(cx),

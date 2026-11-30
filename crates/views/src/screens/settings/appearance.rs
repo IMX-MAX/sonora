@@ -40,6 +40,7 @@ impl SettingsView {
             Group::new("settings-theme").cards(Slot::Theme).rows([
                 Slot::Adaptive,
                 Slot::Glass,
+                Slot::GlassClarity,
                 Slot::CommunityThemes,
             ]),
             Group::new("settings-icons").cards(Slot::Icons),
@@ -497,6 +498,58 @@ impl SettingsView {
                 }))
                 .into_any_element(),
         )
+    }
+
+    /// The slider for how see-through the glass is.
+    pub(super) fn glass_clarity_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = *cx.theme();
+        let look = self.look(cx);
+        let overrides = self.settings.read(cx).theme_overrides();
+        let percent = (look.glass_clarity * 100.).round() as i64;
+
+        let control = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .id("settings-glass-clarity-slider")
+                    .role(Role::Group)
+                    .aria_label(t!("settings-glass-clarity"))
+                    .w(theme.metrics.cover)
+                    .child(
+                        Scrubber::new(&self.glass_clarity, look.glass_clarity)
+                            .name(t!("settings-glass-clarity"))
+                            .value(t!("unit-percent", value = percent))
+                            .colors(theme.progress_bar, theme.muted, theme.foreground)
+                            .on_move(cx.listener(move |this, fraction: &f32, _, cx| {
+                                let glass_clarity = fraction.clamp(0., 1.);
+                                this.settings.update(cx, |settings, cx| {
+                                    settings.set_glass_clarity(glass_clarity, cx);
+                                });
+                                Theme::set(
+                                    Look {
+                                        glass_clarity,
+                                        ..look
+                                    },
+                                    &overrides,
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+            .child(
+                ui::spoken(
+                    "settings-glass-clarity-value",
+                    t!("unit-percent", value = percent),
+                )
+                .flex_none()
+                .w(theme.metrics.control * 1.5)
+                .whitespace_nowrap()
+                .text_right(),
+            );
+
+        self.row(t!("settings-glass-clarity"), control.into_any_element())
     }
 
     pub(super) fn adaptive_row(&self, cx: &mut Context<Self>) -> AnyElement {
