@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lyric_sources::{amll, boidu, lrcred, musixmatch};
+use lyric_sources::{amll, boidu, lrcred};
 use music::{Lyrics, LyricsProvider, LyricsQuery, Voice};
 
 #[tokio::main(flavor = "multi_thread")]
@@ -41,7 +41,6 @@ async fn main() {
         Arc::new(lrcred::LrcRed::new(http.clone())),
         Arc::new(boidu::Boidu::new()),
         Arc::new(amll::Amll::new()),
-        Arc::new(musixmatch::Musixmatch::new(http)),
     ];
 
     for (title, artist, album, seconds) in wanted {

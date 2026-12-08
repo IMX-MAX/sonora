@@ -8,14 +8,14 @@ use crate::subscription::SingleSubscriberSet;
 use crate::taffy::TaffyLayoutEngine;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AtlasTile, AvailableSpace, Backdrop, BackdropLens, BackdropTint, Background, BorderStyle,
-    Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle, DEPTH_PREPASS,
-    Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
-    Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, Filter, FontId, Global,
-    GlobalElementId, GlyphId, GpuSpecs, Hsla, InputHandler, InputPreference, IsZero, KeyBinding,
-    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayerFilter, LayoutId,
-    LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
-    MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
+    AsyncWindowContext, AtlasTile, AvailableSpace, Backdrop, BackdropLens, BackdropTint,
+    Background, BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode,
+    CursorStyle, DEPTH_PREPASS, Decorations, DevicePixels, DispatchActionListener, DispatchNodeId,
+    DispatchTree, DisplayId, Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, Filter,
+    FontId, Global, GlobalElementId, GlyphId, GpuSpecs, Hsla, InputHandler, InputPreference,
+    IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayerFilter,
+    LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
+    MouseEvent, MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
     PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
     Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
     RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
@@ -31,6 +31,7 @@ use crate::{
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, ScrollCoast, TouchGestureRecognizer};
 use crate::interactive::TouchEvent;
+use crate::scene::{Footprint, Shift};
 
 /// A gaussian is cut off after three standard deviations.
 const BLUR_REACH: f32 = 3.;
@@ -89,9 +90,9 @@ pub use a11y::A11ySubtreeBuilder;
 use native_view::NativeViewState;
 pub use native_view::{NativeView, NativeViewId};
 
-use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
 use self::a11y::ROOT_NODE_ID;
+use self::a11y::{A11y, A11yFrame};
 use crate::util::{
     atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
     round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
@@ -266,7 +267,6 @@ impl WindowInvalidator {
         self.inner.borrow_mut().draw_phase = phase
     }
 
-    #[cfg(feature = "profiler")]
     pub fn phase(&self) -> DrawPhase {
         self.inner.borrow().draw_phase
     }
@@ -1092,6 +1092,12 @@ pub(crate) struct Frame {
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
+    /// The cached views this frame replayed somewhere other than where they rendered, with
+    /// where they stand now. Their listeners still hold the places they rendered at, so the
+    /// pointer arriving over one makes it render again.
+    pub(crate) moved_views: Vec<(EntityId, Bounds<Pixels>)>,
+    /// What the frame's accessibility tree took from its elements, and its action listeners.
+    pub(crate) a11y: A11yFrame,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -1111,11 +1117,14 @@ pub(crate) struct PrepaintStateIndex {
     dispatch_tree_index: usize,
     accessed_element_states_index: usize,
     line_layout_index: LineLayoutIndex,
+    a11y_nodes_index: usize,
+    a11y_focus_index: usize,
+    a11y_action_listeners_index: usize,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
-    scene_index: usize,
+    pub(crate) scene_index: usize,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds_index: usize,
     mouse_listeners_index: usize,
@@ -1125,6 +1134,7 @@ pub(crate) struct PaintIndex {
     accessed_element_states_index: usize,
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
+    a11y_action_listeners_index: usize,
 }
 
 impl Frame {
@@ -1149,6 +1159,8 @@ impl Frame {
             input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
             cursor_styles: Vec::new(),
+            moved_views: Vec::new(),
+            a11y: A11yFrame::default(),
 
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: FxHashMap::default(),
@@ -1173,6 +1185,8 @@ impl Frame {
         self.input_handlers.clear();
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
+        self.moved_views.clear();
+        self.a11y.clear();
         self.hitboxes.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
@@ -1705,6 +1719,7 @@ impl Window {
             kind,
             is_movable,
             app_owns_titlebar_drag,
+            frame_interval,
             inactive_frame_interval,
             low_power_frame_interval,
             thermal_frame_interval,
@@ -2055,7 +2070,8 @@ impl Window {
                     thermal_frame_interval,
                     thermal_state,
                     power_mode,
-                );
+                )
+                .max(frame_interval.filter(|_| should_throttle));
                 let animation_frame_interval = scene_animation_interval
                     .get()
                     .filter(|interval| !has_demand_besides_animation && !interval.is_zero());
@@ -2098,6 +2114,8 @@ impl Window {
                             && animation_frame_interval == min_frame_interval
                         {
                             profiler::journal::FrameSkipReason::AnimationFrameRateLimit
+                        } else if frame_interval == min_frame_interval {
+                            profiler::journal::FrameSkipReason::FrameRateLimit
                         } else if inactive_without_high_rate_input
                             && inactive_frame_interval == min_frame_interval
                         {
@@ -4540,7 +4558,7 @@ impl Window {
                 tab_stop_count: self.next_frame.tab_stops.tab_stop_count(),
             };
             // clear the builder state regardless
-            let tree_update = self.a11y.end_frame(frame_info);
+            let tree_update = self.a11y.end_frame(frame_info, &mut self.next_frame.a11y);
 
             if should_send_a11y_update {
                 log::debug!(
@@ -4692,7 +4710,7 @@ impl Window {
                             .iter()
                             .copied(),
                     );
-                    self.reuse_prepaint(prepaint_range);
+                    self.reuse_prepaint(prepaint_range, None);
                 }
                 let prepaint_end = self.prepaint_index();
                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
@@ -4738,7 +4756,7 @@ impl Window {
                 });
                 deferred_draw.accessed_entities.extend(accessed_entities);
             } else {
-                self.reuse_paint(deferred_draw.paint_range.clone());
+                self.reuse_paint(deferred_draw.paint_range.clone(), None);
             }
             let paint_end = self.paint_index();
             deferred_draw.paint_range = paint_start..paint_end;
@@ -4762,15 +4780,48 @@ impl Window {
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             line_layout_index: self.text_system.layout_index(),
+            a11y_nodes_index: self.a11y.node_index(),
+            a11y_focus_index: self.a11y.focus_index(),
+            a11y_action_listeners_index: self.next_frame.a11y.action_listeners.len(),
         }
     }
 
-    pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
-        self.next_frame.hitboxes.extend(
-            self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
-                .iter()
-                .cloned(),
-        );
+    /// Whether a cached view recorded last frame can replay into this frame's accessibility
+    /// tree. It can unless a client is active now and last frame built no tree.
+    pub(crate) fn can_replay_a11y(&self) -> bool {
+        !self.a11y.is_active() || self.rendered_frame.a11y.built
+    }
+
+    /// Records again what a cached view prepainted last frame, moved by `shift` when the view
+    /// moved since. A moved view holds no tooltips and no deferred draws, which
+    /// [`Window::view_shift`] makes sure of. While a client is active its accessibility nodes
+    /// and focus calls go into this frame's tree, which needs [`Window::can_replay_a11y`].
+    pub(crate) fn reuse_prepaint(
+        &mut self,
+        range: Range<PrepaintStateIndex>,
+        shift: Option<&Shift>,
+    ) {
+        if self.a11y.is_active() {
+            debug_assert!(self.rendered_frame.a11y.built);
+            self.a11y.replay(
+                &self.rendered_frame.a11y,
+                range.start.a11y_nodes_index..range.end.a11y_nodes_index,
+                range.start.a11y_focus_index..range.end.a11y_focus_index,
+                shift,
+            );
+            self.reuse_a11y_action_listeners(
+                range.start.a11y_action_listeners_index..range.end.a11y_action_listeners_index,
+            );
+        }
+        let hitboxes =
+            &self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index];
+        match shift {
+            None => self.next_frame.hitboxes.extend(hitboxes.iter().cloned()),
+            Some(shift) => self
+                .next_frame
+                .hitboxes
+                .extend(hitboxes.iter().map(|hitbox| moved_hitbox(hitbox, shift))),
+        }
         self.next_frame.tooltip_requests.extend(
             self.rendered_frame.tooltip_requests
                 [range.start.tooltips_index..range.end.tooltips_index]
@@ -4832,17 +4883,32 @@ impl Window {
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
+            a11y_action_listeners_index: self.next_frame.a11y.action_listeners.len(),
         }
     }
 
-    pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+    /// Moves the accessibility action listeners in `range` of last frame to this one.
+    fn reuse_a11y_action_listeners(&mut self, range: Range<usize>) {
+        self.next_frame.a11y.action_listeners.extend(
+            self.rendered_frame.a11y.action_listeners[range]
+                .iter_mut()
+                .map(|(node, action, listener)| (*node, *action, listener.take())),
+        );
+    }
+
+    /// Paints again what a cached view painted last frame, moved by `shift` when the view moved
+    /// since. A moved view holds no input handlers, which [`Window::view_shift`] makes sure of.
+    pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>, shift: Option<&Shift>) {
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
             [range.start.debug_bounds_index..range.end.debug_bounds_index]
         {
-            self.next_frame
-                .record_debug_bounds(selector.clone(), *bounds);
+            let offset = shift.map_or_else(Point::default, |shift| shift.logical);
+            self.next_frame.record_debug_bounds(
+                selector.clone(),
+                Bounds::new(bounds.origin + offset, bounds.size),
+            );
         }
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
@@ -4854,7 +4920,10 @@ impl Window {
             self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
                 ..range.end.window_control_hitboxes_index]
                 .iter()
-                .cloned(),
+                .map(|(area, hitbox)| match shift {
+                    None => (*area, hitbox.clone()),
+                    Some(shift) => (*area, moved_hitbox(hitbox, shift)),
+                }),
         );
         self.next_frame.input_handlers.extend(
             self.rendered_frame.input_handlers
@@ -4868,6 +4937,11 @@ impl Window {
                 .iter_mut()
                 .map(|listener| listener.take()),
         );
+        if self.a11y.is_active() {
+            self.reuse_a11y_action_listeners(
+                range.start.a11y_action_listeners_index..range.end.a11y_action_listeners_index,
+            );
+        }
         self.next_frame.accessed_element_states.extend(
             self.rendered_frame.accessed_element_states[range.start.accessed_element_states_index
                 ..range.end.accessed_element_states_index]
@@ -4881,10 +4955,209 @@ impl Window {
 
         self.text_system
             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
-        self.next_frame.scene.replay(
-            range.start.scene_index..range.end.scene_index,
-            &self.rendered_frame.scene,
+        let scene_range = range.start.scene_index..range.end.scene_index;
+        match shift {
+            None => self
+                .next_frame
+                .scene
+                .replay(scene_range, &self.rendered_frame.scene),
+            Some(shift) => {
+                self.next_frame
+                    .scene
+                    .replay_moved(scene_range, &self.rendered_frame.scene, shift)
+            }
+        }
+    }
+
+    /// The device mask a primitive painted here gets.
+    pub(crate) fn primitive_mask(&self) -> Bounds<ScaledPixels> {
+        self.cover_bounds(self.content_mask().bounds)
+    }
+
+    /// How a cached view that recorded its output at `was` inside the mask `was_mask` can replay
+    /// it at `now` inside the current mask, or `None` when it has to render. The view has to
+    /// keep its size and move a whole number of device pixels, so snapped edges and glyph
+    /// positions land where a render would put them. It renders when its output reads where it
+    /// stands or could change by moving: a tooltip, a deferred draw or an input handler,
+    /// something its clip left out, a mask it set that the clip around it could cut
+    /// differently now, a window edge, or the pointer over it before or after, whose hover a
+    /// render would show.
+    pub(crate) fn view_shift(
+        &self,
+        was: Bounds<Pixels>,
+        was_mask: &ContentMask<Pixels>,
+        now: Bounds<Pixels>,
+        prepaint: &Range<PrepaintStateIndex>,
+        paint: &Range<PaintIndex>,
+        footprint: &Footprint,
+    ) -> Option<Shift> {
+        if was.size != now.size || footprint.fixed {
+            return None;
+        }
+        if prepaint.end.tooltips_index != prepaint.start.tooltips_index
+            || prepaint.end.deferred_draws_index != prepaint.start.deferred_draws_index
+            || paint.end.input_handlers_index != paint.start.input_handlers_index
+        {
+            return None;
+        }
+
+        let scale_factor = self.scale_factor();
+        let logical = now.origin - was.origin;
+        let whole = |value: Pixels| {
+            let device = value.0 * scale_factor;
+            ((device - device.round()).abs() < 1e-3).then(|| ScaledPixels(device.round()))
+        };
+        let device = point(whole(logical.x)?, whole(logical.y)?);
+        let moved = |bounds: Bounds<ScaledPixels>| Bounds::new(bounds.origin + device, bounds.size);
+
+        // Masks are compared on the device pixels primitives carry, since rounding them out
+        // can land a pixel apart from the bounds they came from.
+        let from = self.cover_bounds(was_mask.bounds);
+        let to = self.primitive_mask();
+        let span = |bounds: Bounds<ScaledPixels>, axis: usize| match axis {
+            0 => (bounds.left().0, bounds.right().0),
+            _ => (bounds.top().0, bounds.bottom().0),
+        };
+        // Along an axis where the mask around the view moved exactly as far as the view, as a
+        // row's own clip does, every mask inside moves along. Along any other, the mask around
+        // it may now cut a mask the view set differently, unless that mask lies strictly
+        // inside it before and after the move, so the view's own clip decides alone.
+        let rigid = [0, 1].map(|axis| span(moved(from), axis) == span(to, axis));
+        // A view holding the whole clip around it may hold an element clipping to bounds wider
+        // than that clip, whose mask came out as the outer one but has to be cut anew.
+        let holds = |bounds: Bounds<Pixels>, outer: Bounds<ScaledPixels>| {
+            let bounds = self.cover_bounds(bounds);
+            bounds.origin.x <= outer.origin.x
+                && bounds.origin.y <= outer.origin.y
+                && bounds.right() >= outer.right()
+                && bounds.bottom() >= outer.bottom()
+        };
+        if !(rigid[0] && rigid[1]) && (holds(was, from) || holds(now, to)) {
+            return None;
+        }
+        let strictly = |inner: Bounds<ScaledPixels>, outer: Bounds<ScaledPixels>, axis: usize| {
+            let ((start, end), (outer_start, outer_end)) = (span(inner, axis), span(outer, axis));
+            start > outer_start && end < outer_end
+        };
+        if let Some(inner) = footprint.inner
+            && (0..2).any(|axis| {
+                !rigid[axis] && !(strictly(inner, from, axis) && strictly(moved(inner), to, axis))
+            })
+        {
+            return None;
+        }
+
+        // Hitboxes are clipped to the window on every side, and past the right and bottom
+        // edges the frame goes on into the overscan, where a clip reaching an edge grows and a
+        // quad ending at one gets strips. So along an axis the view moves along, its masks stay
+        // inside the window, and nothing it draws reaches those edges while there is overscan.
+        let width = (self.viewport_size.width.0 * scale_factor).round();
+        let height = (self.viewport_size.height.0 * scale_factor).round();
+        let overscan = self.backdrop_overscan_pixels();
+        let axes = [
+            (device.x.0 != 0., !overscan.width.is_zero(), width),
+            (device.y.0 != 0., !overscan.height.is_zero(), height),
+        ];
+        let clear = |bounds: Bounds<ScaledPixels>, mask: bool| {
+            axes.iter()
+                .enumerate()
+                .all(|(axis, &(moves, overscanned, edge))| {
+                    let (start, end) = span(bounds, axis);
+                    !moves
+                        || ((!overscanned || end < edge - 0.5)
+                            && (!mask || (start >= 0. && end <= edge)))
+                })
+        };
+        let clear_both = |bounds: Bounds<ScaledPixels>, mask: bool| {
+            clear(bounds, mask) && clear(moved(bounds), mask)
+        };
+        if footprint
+            .extent
+            .is_some_and(|extent| !clear_both(extent, false))
+            || footprint
+                .inner
+                .is_some_and(|inner| !clear_both(inner, true))
+        {
+            return None;
+        }
+
+        // A hitbox clipped by an element inside the view carries that clip, which the mask
+        // around the view may now cut differently. Hitboxes clip on logical pixels, so the
+        // rules of an inner mask are checked there, against the masks clipped to the window.
+        let hitboxes = &self.rendered_frame.hitboxes
+            [prepaint.start.hitboxes_index..prepaint.end.hitboxes_index];
+        let visible = Bounds::new(Point::default(), self.viewport_size);
+        let hitbox_from = was_mask.bounds.intersect(&visible);
+        let hitbox_to = self.content_mask().bounds.intersect(&visible);
+        let logical_span = |bounds: Bounds<Pixels>, axis: usize| match axis {
+            0 => (bounds.left().0, bounds.right().0),
+            _ => (bounds.top().0, bounds.bottom().0),
+        };
+        let logical_moved =
+            |bounds: Bounds<Pixels>| Bounds::new(bounds.origin + logical, bounds.size);
+        let hitbox_rigid = [0, 1].map(|axis| {
+            logical_span(logical_moved(hitbox_from), axis) == logical_span(hitbox_to, axis)
+        });
+        let logical_strictly = |inner: Bounds<Pixels>, outer: Bounds<Pixels>, axis: usize| {
+            let ((start, end), (outer_start, outer_end)) =
+                (logical_span(inner, axis), logical_span(outer, axis));
+            start > outer_start && end < outer_end
+        };
+        if hitboxes.iter().any(|hitbox| {
+            let mask = hitbox.content_mask.bounds;
+            mask != hitbox_from
+                && (0..2).any(|axis| {
+                    !hitbox_rigid[axis]
+                        && !(logical_strictly(mask, hitbox_from, axis)
+                            && logical_strictly(logical_moved(mask), hitbox_to, axis))
+                })
+        }) {
+            return None;
+        }
+
+        let pointer = self.mouse_position();
+        let under = |bounds: Bounds<Pixels>| {
+            bounds.contains(&pointer)
+                || Bounds::new(bounds.origin + logical, bounds.size).contains(&pointer)
+        };
+        if under(was)
+            || hitboxes
+                .iter()
+                .any(|hitbox| under(hitbox.bounds) || self.captured_hitbox == Some(hitbox.id))
+        {
+            return None;
+        }
+
+        Some(Shift {
+            logical,
+            device,
+            outer: (from, to),
+            hitbox_outer: (hitbox_from, hitbox_to),
+        })
+    }
+
+    /// Where `hitbox` stands in the frame drawn last, or in the one being drawn while it
+    /// prepaints or paints. A cached view replayed in a new place moves its hitboxes but keeps
+    /// the ones its listeners captured where it rendered, so a listener that measures against
+    /// its hitbox asks here. Falls back to the captured bounds once the hitbox is gone.
+    pub fn hitbox_bounds(&self, hitbox: &Hitbox) -> Bounds<Pixels> {
+        let drawing = matches!(
+            self.invalidator.phase(),
+            DrawPhase::Prepaint | DrawPhase::Paint
         );
+        let find = |frame: &Frame| {
+            frame
+                .hitboxes
+                .iter()
+                .rev()
+                .find(|found| found.id == hitbox.id)
+                .map(|found| found.bounds)
+        };
+        drawing
+            .then(|| find(&self.next_frame))
+            .flatten()
+            .or_else(|| find(&self.rendered_frame))
+            .unwrap_or(hitbox.bounds)
     }
 
     /// Push a text style onto the stack, and call a function with that style active.
@@ -5524,7 +5797,9 @@ impl Window {
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
-        let element_bounds = self.cover_bounds(bounds);
+        // The clip ends on the same device pixels as the element's fill, or a fractional edge
+        // leaves a row with neither fill nor shadow.
+        let element_bounds = self.snap_bounds(bounds);
         let element_corner_radii = corner_radii.scale(scale_factor);
         for shadow in shadows {
             if shadow.inset {
@@ -5595,7 +5870,7 @@ impl Window {
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
-        let element_bounds = self.cover_bounds(bounds);
+        let element_bounds = self.snap_bounds(bounds);
         let element_corner_radii = corner_radii.scale(scale_factor);
         for shadow in shadows {
             if !shadow.inset {
@@ -5712,6 +5987,23 @@ impl Window {
         reach: Pixels,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
+        self.with_clipped_filter(bounds, filter, Corners::default(), 0., reach, f)
+    }
+
+    /// [`Window::with_filter`] that also clips the layer to `bounds` rounded by `corners` and
+    /// smoothed by `corner_smoothing`, when the filter asks for it with `clip_corners`. A clipped
+    /// layer keeps no room past `bounds`.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn with_clipped_filter<R>(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        filter: LayerFilter,
+        corners: Corners<Pixels>,
+        corner_smoothing: f32,
+        reach: Pixels,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
@@ -5728,7 +6020,21 @@ impl Window {
             );
         }
         let grows_from = filter.scale_origin;
+        let element_bounds = bounds.scale(scale_factor);
+        // An unclipped layer leaves its clip empty, so siblings with the same effects still
+        // compare equal and share one composite.
+        let (clip, corners, corner_smoothing) = match filter.clip_corners {
+            true => (
+                element_bounds,
+                corners.scale(scale_factor),
+                corner_smoothing,
+            ),
+            false => (Bounds::default(), Corners::default(), 0.),
+        };
         let filter = Filter {
+            clip,
+            corners,
+            corner_smoothing,
             blur: filter.blur.map_or(0., |blur| blur.0 * scale_factor),
             fade_top: filter.fade_top.map_or(0., |fade| fade.0 * scale_factor),
             fade_bottom: filter.fade_bottom.map_or(0., |fade| fade.0 * scale_factor),
@@ -5743,7 +6049,6 @@ impl Window {
             return f(self);
         }
 
-        let element_bounds = bounds.scale(scale_factor);
         let transform_origin = match grows_from {
             Some(origin) => {
                 element_bounds.origin
@@ -5755,7 +6060,7 @@ impl Window {
             None => element_bounds.center(),
         };
         let fades = filter.fade_top + filter.fade_bottom + filter.fade_left + filter.fade_right;
-        let reach = match fades > 0. {
+        let reach = match fades > 0. || filter.rounds() {
             true => 0.,
             false => reach.0.max(0.) * scale_factor,
         };
@@ -7090,10 +7395,12 @@ impl Window {
         let update_count_before = self.invalidator.update_count();
         // Track input modality for focus-visible styling and hover suppression.
         // Hover is suppressed during keyboard modality so that keyboard navigation
-        // doesn't show hover highlights on the item under the mouse cursor.
+        // doesn't show hover highlights on the item under the mouse cursor. A key's auto-repeat
+        // leaves the modality alone, since the press already set it, and a repeat arriving
+        // between a mouse down and up would otherwise drop the click.
         let old_modality = self.last_input_modality;
         self.last_input_modality = match &event {
-            PlatformInput::KeyDown(_) => InputModality::Keyboard,
+            PlatformInput::KeyDown(key_down) if !key_down.is_held => InputModality::Keyboard,
             // Android has no pointer: its platform layer turns a tap into a mouse move, press
             // and release, so those count as touch there. Without this a key press, the
             // keyboard's Enter or the system back button included, would leave the window in
@@ -7494,6 +7801,19 @@ impl Window {
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+
+        // A view replayed in a new place renders again once the pointer reaches it, so the
+        // listeners after this event measure against where it stands.
+        if !self.rendered_frame.moved_views.is_empty() {
+            let pointer = self.mouse_position();
+            self.rendered_frame.moved_views.retain(|(view, bounds)| {
+                let reached = bounds.contains(&pointer);
+                if reached {
+                    cx.notify(*view);
+                }
+                !reached
+            });
+        }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -8608,32 +8928,43 @@ impl Window {
         action: accesskit::Action,
         listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
     ) {
-        self.a11y
+        self.next_frame
+            .a11y
             .action_listeners
-            .entry(node_id)
-            .or_default()
-            .push((action, Box::new(listener)));
+            .push((node_id, action, Some(Box::new(listener))));
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
-        // Take listeners out temporarily so the closures can borrow Window
-        // mutably, then restore them afterward.
-        if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {
-            let extra_data = request.data.as_ref();
-            let mut matched = false;
-            for (action, listener) in &mut listeners {
-                if *action == request.action {
-                    listener(extra_data, self, cx);
-                    matched = true;
-                }
+        // Take each listener out while it runs so the closure can borrow Window
+        // mutably, then put it back.
+        let extra_data = request.data.as_ref();
+        let mut matched = false;
+        for ix in 0..self.rendered_frame.a11y.action_listeners.len() {
+            let Some((node, action, listener)) =
+                self.rendered_frame.a11y.action_listeners.get_mut(ix)
+            else {
+                break;
+            };
+            if *node != request.target_node || *action != request.action {
+                continue;
             }
-            self.a11y
-                .action_listeners
-                .insert(request.target_node, listeners);
-            if matched {
-                return;
+            let Some(mut listener) = listener.take() else {
+                continue;
+            };
+            let drawn = self.drawn_frames;
+            listener(extra_data, self, cx);
+            matched = true;
+            // A frame drawn while the listener ran replaced the list, so its slot is gone.
+            if self.drawn_frames == drawn
+                && let Some((_, _, slot @ None)) =
+                    self.rendered_frame.a11y.action_listeners.get_mut(ix)
+            {
+                *slot = Some(listener);
             }
+        }
+        if matched {
+            return;
         }
 
         // Fall back to built-in action handling.
@@ -9483,6 +9814,25 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
         Ok(())
     } else {
         ELEMENT_ARENA.try_with(|arena| callback(&mut arena.borrow_mut()))
+    }
+}
+
+/// `hitbox` moved along by `shift`. A mask the view it belongs to was drawn inside alone
+/// becomes the one around the view now, and any other moves with the view.
+fn moved_hitbox(hitbox: &Hitbox, shift: &Shift) -> Hitbox {
+    let (from, to) = shift.hitbox_outer;
+    let mask = hitbox.content_mask.bounds;
+    let content_mask = ContentMask {
+        bounds: match mask == from {
+            true => to,
+            false => Bounds::new(mask.origin + shift.logical, mask.size),
+        },
+    };
+    Hitbox {
+        id: hitbox.id,
+        bounds: Bounds::new(hitbox.bounds.origin + shift.logical, hitbox.bounds.size),
+        content_mask,
+        behavior: hitbox.behavior,
     }
 }
 

@@ -1655,14 +1655,32 @@ fn vs_backdrop(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) i
 fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
     let backdrop = load_backdrop(input.backdrop_id);
     let position = input.position.xy;
+    let lens = backdrop_lens(backdrop, position);
+    let red = textureSample(t_sprite, s_sprite, (position + lens.shift * (1.0 - LENS_FRINGE)) / globals.viewport_size);
+    let green = textureSample(t_sprite, s_sprite, (position + lens.shift) / globals.viewport_size);
+    let blue = textureSample(t_sprite, s_sprite, (position + lens.shift * (1.0 + LENS_FRINGE)) / globals.viewport_size);
+    return backdrop_shade(backdrop, lens, vec4<f32>(red.r, green.g, blue.b, green.a));
+}
+
+// Where a pixel of a backdrop sits on its pane of glass: how far it is from the edge, how far
+// into the rim from 0 at its inner side to 1 at the edge, which way the edge faces, and how far
+// the rim bends the read of the copy.
+struct BackdropLens {
+    distance: f32,
+    rim: f32,
+    normal: vec2<f32>,
+    shift: vec2<f32>,
+}
+
+// The lens: the rim is the rounded edge of a pane as thick as `lens`, whose slope steepens
+// towards the edge as a sphere's does. A ray through it lands nearer the middle, so the copy is
+// read that much further in along the edge's normal. A backdrop without a lens reads straight.
+fn backdrop_lens(backdrop: Backdrop, position: vec2<f32>) -> BackdropLens {
     let distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing);
-    let coverage = saturate(0.5 - distance);
-    // The lens: the rim is the rounded edge of a pane as thick as `lens`, whose slope steepens
-    // towards the edge as a sphere's does. A ray through it lands nearer the middle, so the
-    // copy is read that much further in along the edge's normal, red a little less far than
-    // blue, which fringes what the rim bends as glass does.
-    let depth = max(-distance, 0.0);
-    let rim = saturate(1.0 - depth / max(backdrop.lens, 0.001)) * step(0.001, backdrop.lens);
+    if (backdrop.lens < 0.001) {
+        return BackdropLens(distance, 0.0, vec2<f32>(0.0), vec2<f32>(0.0));
+    }
+    let rim = saturate(1.0 + distance / backdrop.lens);
     let across = vec2<f32>(
         quad_sdf(position + vec2<f32>(1.0, 0.0), backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing)
             - quad_sdf(position - vec2<f32>(1.0, 0.0), backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing),
@@ -1671,11 +1689,13 @@ fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
     );
     let normal = across / max(length(across), 0.0001);
     let bend = 1.0 - sqrt(1.0 - rim * rim);
-    let shift = -normal * bend * backdrop.lens * LENS_REACH;
-    let red = textureSample(t_sprite, s_sprite, (position + shift * (1.0 - LENS_FRINGE)) / globals.viewport_size);
-    let green = textureSample(t_sprite, s_sprite, (position + shift) / globals.viewport_size);
-    let blue = textureSample(t_sprite, s_sprite, (position + shift * (1.0 + LENS_FRINGE)) / globals.viewport_size);
-    let sampled = vec4<f32>(red.r, green.g, blue.b, green.a);
+    return BackdropLens(distance, rim, normal, -normal * bend * backdrop.lens * LENS_REACH);
+}
+
+// The blurred copy `sampled` of the pixel `lens` describes, tinted, saturated, lit along the rim
+// and scaled by coverage and opacity for the additive half of the mix.
+fn backdrop_shade(backdrop: Backdrop, lens: BackdropLens, sampled: vec4<f32>) -> vec4<f32> {
+    let coverage = saturate(0.5 - lens.distance);
     let luma = dot(sampled.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     let vivid = clamp(mix(vec3<f32>(luma), sampled.rgb, backdrop.saturation), vec3<f32>(0.0), vec3<f32>(sampled.a));
     let tint = hsla_to_rgba(backdrop.tint);
@@ -1683,9 +1703,9 @@ fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
     // The light the rim catches: a hairline along the edge, brightest where the edge faces the
     // light and where it faces away from it, as a bevel lit from above shines at both ends,
     // over a faint sheen that fades across the rim.
-    let facing = dot(normal, LENS_LIGHT);
-    let hairline = 1.0 - smoothstep(0.75, 2.5, depth);
-    let shine = hairline * (0.25 + 0.75 * facing * facing) + rim * rim * rim * LENS_SHEEN;
+    let facing = dot(lens.normal, LENS_LIGHT);
+    let hairline = 1.0 - smoothstep(0.75, 2.5, max(-lens.distance, 0.0));
+    let shine = hairline * (0.25 + 0.75 * facing * facing) + lens.rim * lens.rim * lens.rim * LENS_SHEEN;
     let lit = mix(tinted, vec4<f32>(1.0), saturate(shine * backdrop.rim_light) * step(0.001, backdrop.lens));
 
     return lit * coverage * backdrop.opacity;
@@ -1832,6 +1852,77 @@ fn fs_pyramid_up(input: BlurVarying) -> @location(0) vec4<f32> {
     return pyramid_taps(input.position.xy * 0.5, vec2<f32>(0.5), blur_extent(blur.level));
 }
 
+// A software rasteriser blurs a wide backdrop without a pyramid's passes back up: it runs the
+// passes down and the gaussian, and `fs_backdrop_soft` samples the deepest level with a cubic
+// B-spline. The passes up write the most texels of the blur into the frame's largest targets,
+// and the B-spline at the composite reads that level only under the backdrop itself.
+
+// How many times smaller than the frame a blur level is on each side, found from its size: the
+// frame halved, rounding up, until it matches, at most `BLUR_LEVELS` times.
+fn blur_shrink_of(dimensions: vec2<u32>) -> f32 {
+    let frame = vec2<u32>(globals.viewport_size);
+    var level = 0u;
+    while (level < 6u && any(((frame + vec2<u32>((1u << level) - 1u)) >> vec2<u32>(level)) != dimensions)) {
+        level += 1u;
+    }
+    return f32(1u << level);
+}
+
+// Samples the texture at `at`, in its texels, through a cubic B-spline: four bilinear taps placed
+// so their weights add up to the spline's sixteen. A bilinear tap alone draws a tent between
+// texel centres, whose kinks show a shallow level's texels as a grid of soft squares; the spline
+// runs smoothly through them.
+fn sample_bspline(at: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(t_sprite));
+    let shifted = at - 0.5;
+    let base = floor(shifted);
+    let f = shifted - base;
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+    let w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    let w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+    let w3 = f3 / 6.0;
+    let near = w0 + w1;
+    let far = w2 + w3;
+    let near_at = (base - 0.5 + w1 / near) / size;
+    let far_at = (base + 1.5 + w3 / far) / size;
+    return near.x * near.y * textureSample(t_sprite, s_sprite, near_at)
+        + far.x * near.y * textureSample(t_sprite, s_sprite, vec2<f32>(far_at.x, near_at.y))
+        + near.x * far.y * textureSample(t_sprite, s_sprite, vec2<f32>(near_at.x, far_at.y))
+        + far.x * far.y * textureSample(t_sprite, s_sprite, far_at);
+}
+
+struct SoftBackdropVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) backdrop_id: u32,
+    @location(1) @interpolate(flat) shrink: f32,
+}
+
+// `vs_backdrop`, along with how many times smaller than the frame the bound blur level is.
+@vertex
+fn vs_backdrop_soft(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> SoftBackdropVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let backdrop = load_backdrop(instance_id);
+
+    var out = SoftBackdropVarying();
+    let clipped = clip_to_mask(unit_vertex, backdrop.bounds, backdrop.content_mask);
+    out.position = to_device_position_impl(clipped.position);
+    out.backdrop_id = instance_id;
+    out.shrink = blur_shrink_of(textureDimensions(t_sprite));
+    return out;
+}
+
+// `fs_backdrop` over the deepest level of a blur that never grew back to full size, sampled
+// through the B-spline.
+@fragment
+fn fs_backdrop_soft(input: SoftBackdropVarying) -> @location(0) vec4<f32> {
+    let backdrop = load_backdrop(input.backdrop_id);
+    let lens = backdrop_lens(backdrop, input.position.xy);
+    let sampled = sample_bspline((input.position.xy + lens.shift) / input.shrink);
+    return backdrop_shade(backdrop, lens, sampled);
+}
+
 // Copies the frame into the window texel for texel. The frame can be larger than the window by
 // the overscan past its right and bottom edges, which the copy leaves behind.
 @fragment
@@ -1840,6 +1931,9 @@ fn fs_blit(input: BlurVarying) -> @location(0) vec4<f32> {
 }
 
 // --- layer masks --- //
+
+// The most taps a side `mask_sample` takes across one pixel of a shrunk layer.
+const MASK_TAPS: f32 = 8.0;
 
 struct Mask {
     source_bounds: Bounds,
@@ -1852,6 +1946,10 @@ struct Mask {
     fade_left: f32,
     fade_right: f32,
     pad: f32,
+    // The bounds the layer is clipped to in source coordinates, rounded by `corners`.
+    clip: Bounds,
+    corners: Corners,
+    corner_smoothing: f32,
 }
 
 @fragment
@@ -1862,8 +1960,7 @@ fn fs_mask(input: BlurVarying) -> @location(0) vec4<f32> {
     if (coverage <= 0.0) {
         return vec4<f32>(0.0);
     }
-    let uv = mask_texel(mask, source_point) / globals.viewport_size;
-    return textureSample(t_sprite, s_sprite, uv) * coverage;
+    return mask_sample(mask, source_point) * coverage;
 }
 
 // `fs_mask` for a layer the gaussian has only blurred across, which runs the pass down on the
@@ -1929,6 +2026,29 @@ fn mask_texel(mask: Mask, source_point: vec2<f32>) -> vec2<f32> {
     return clamp(source_point, low, max(low, high));
 }
 
+// A layer's source averaged over what one destination pixel covers of it. A layer drawn at less
+// than half its size covers more than the two by two texels one bilinear tap reads, so it takes a
+// grid of taps at most two texels apart, as a mipmap level would, rather than skip most of the
+// picture and shimmer as it shrinks. Past `MASK_TAPS` a side the taps spread further apart.
+fn mask_sample(mask: Mask, source_point: vec2<f32>) -> vec4<f32> {
+    let footprint = 1.0 / mask.scale;
+    let taps = clamp(ceil(footprint * 0.5), 1.0, MASK_TAPS);
+    if (taps <= 1.0) {
+        let uv = mask_texel(mask, source_point) / globals.viewport_size;
+        return textureSampleLevel(t_sprite, s_sprite, uv, 0.0);
+    }
+    let spacing = footprint / taps;
+    var total = vec4<f32>(0.0);
+    for (var row = 0.0; row < taps; row += 1.0) {
+        for (var column = 0.0; column < taps; column += 1.0) {
+            let offset = (vec2<f32>(column, row) + 0.5 - taps * 0.5) * spacing;
+            let uv = mask_texel(mask, source_point + offset) / globals.viewport_size;
+            total += textureSampleLevel(t_sprite, s_sprite, uv, 0.0);
+        }
+    }
+    return total / (taps * taps);
+}
+
 // How much of a destination pixel a layer covers, counting only the part of its source inside
 // the frame. An untransformed layer keeps the frame's pixel grid, so a pixel is in or out. A
 // transformed one covers each pixel as far as its transformed bounds overlap it, which smooths
@@ -1980,6 +2100,14 @@ fn mask_coverage(mask: Mask, destination_point: vec2<f32>, source_point: vec2<f3
     if (mask.fade_right > 0.0) {
         let right = mask.fade_bounds.origin.x + mask.fade_bounds.size.x - source_point.x;
         fade = min(fade, smoothstep(0.0, mask.fade_right, right));
+    }
+    // A layer clipped to rounded corners covers each pixel as far as it lies inside them,
+    // measured in frame pixels so the curve antialiases over one pixel at any scale.
+    let corners = mask.corners;
+    if (corners.top_left > 0.0 || corners.top_right > 0.0 || corners.bottom_right > 0.0
+        || corners.bottom_left > 0.0) {
+        let outside = quad_sdf(source_point, mask.clip, corners, mask.corner_smoothing);
+        fade *= saturate(0.5 - outside * mask.scale);
     }
 
     return coverage * fade;

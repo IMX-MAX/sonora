@@ -23,7 +23,11 @@ pub fn save_as(track: &Track, format: Format, cx: &mut App) {
     let sonora = Sonora::global(cx);
     let (playback, cover) = (sonora.playback.clone(), sonora.cover.clone());
     let name = file_name(track, format);
-    let scratch = scratch_dir().join(format!("{:016x}.{}", rand_suffix(&id), format.extension()));
+    let scratch = scratch_dir().join(format!(
+        "{:016x}.{}",
+        rand_suffix(&id.to_string()),
+        format.extension()
+    ));
     if let Some(parent) = scratch.parent() {
         std::fs::create_dir_all(parent).ok();
     }
@@ -33,22 +37,22 @@ pub fn save_as(track: &Track, format: Format, cx: &mut App) {
     };
     let cover_url = track
         .album_id
-        .as_deref()
+        .as_ref()
         .and_then(|album| cover.read(cx).large_for(album))
         .or(track.cover.as_deref())
         .map(str::to_owned);
     let tags = Tags {
-        title: track.name.clone(),
-        artist: track.artists.clone(),
-        album: Some(track.album.clone()),
+        title: track.name.to_string(),
+        artist: track.artists.to_string(),
+        album: Some(track.album.to_string()),
         cover: None,
     };
     let toast = Toasts::post(
-        Toast::new(Outcome::Loading, "toast-song-saving").name(track.name.clone()),
+        Toast::new(Outcome::Loading, "toast-song-saving").name(track.name.to_string()),
         cx,
     );
     let io = Io::global(cx);
-    let title = track.name.clone();
+    let title = track.name.to_string();
     cx.spawn(async move |cx| {
         let saved = join(io.spawn(async move {
             let encoded = work.await;

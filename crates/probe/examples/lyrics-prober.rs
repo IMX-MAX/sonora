@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
-use lyric_sources::{amll, boidu, kugou, lrclib, lrcred, musixmatch, netease};
+use lyric_sources::{amll, boidu, kugou, lrclib, lrcred, netease};
 use music::{Lyrics, LyricsHit, LyricsProvider, LyricsQuery, MusicApi, Track, TrackKey};
 use spotify::{AuthConfig, SpotifyClient, auth};
 use youtube::YouTubeClient;
@@ -25,7 +25,6 @@ fn providers() -> Vec<Arc<dyn LyricsProvider>> {
         Arc::new(lrcred::LrcRed::new(http.clone())),
         Arc::new(boidu::Boidu::new()),
         Arc::new(amll::Amll::new()),
-        Arc::new(musixmatch::Musixmatch::new(http.clone())),
         Arc::new(lrclib::LrcLib::new(http.clone())),
         Arc::new(kugou::Kugou::new(http.clone())),
         Arc::new(netease::NetEase::new(http)),
@@ -45,10 +44,14 @@ async fn main() -> Result<()> {
     let (track, provider) = resolve(&link).await?;
     let query = LyricsQuery {
         title: track.name.clone(),
-        artist: track.artists.clone(),
-        album: (!track.album.is_empty()).then(|| track.album.clone()),
+        artist: track.artists.to_string(),
+        album: (!track.album.is_empty()).then(|| track.album.to_string()),
         duration: track.duration,
-        track: track.id.clone().map(|id| TrackKey { provider, id }),
+        track: track.provider_id().map(|id| TrackKey {
+            provider,
+            kind: provider,
+            id: id.to_owned(),
+        }),
     };
 
     println!(
@@ -58,8 +61,7 @@ async fn main() -> Result<()> {
         track.album,
         clock(track.duration),
         track
-            .id
-            .as_deref()
+            .provider_id()
             .map(|id| format!("{provider}:{id}"))
             .unwrap_or_else(|| "no id".to_owned()),
     );

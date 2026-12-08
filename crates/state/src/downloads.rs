@@ -4,7 +4,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use gpui::{App, Context, Entity, EventEmitter, SharedString, Task};
-use music::{Album, AlbumDetail, Fraction, Playlist, PlaylistDetail, Track};
+use music::features::{DownloadGap, PlainDownloads};
+use music::{Album, AlbumDetail, Fraction, ItemId, Playlist, PlaylistDetail, Track};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use storage::Database;
@@ -12,7 +13,7 @@ use storage::Database;
 use crate::catalog::CatalogSource;
 use crate::{
     Collection, Io, Library, LibraryEvent, Network, Outcome, Playback, Reconnected, Session,
-    SessionEvent, SessionState, Target, Toast, Toasts, join,
+    SessionEvent, SessionState, Shelf, Target, Toast, Toasts, join,
 };
 
 /// How many tracks download at once. Two keep the line busy without starving a track that is
@@ -48,12 +49,18 @@ pub enum Progress {
     Failed,
 }
 
-/// What a download in the list of running ones is of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a download in the list of running ones is of, with the album or playlist it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Subject {
-    Album,
-    Playlist,
+    Album(ItemId),
+    Playlist(ItemId),
     Song,
+}
+
+impl Subject {
+    pub fn is_song(&self) -> bool {
+        matches!(self, Self::Song)
+    }
 }
 
 /// An album, playlist or song that is downloading, as the list of running downloads shows it.
@@ -117,7 +124,7 @@ impl Set {
         self.tracks
             .iter()
             .filter(|track| downloadable(track))
-            .filter_map(|track| track.id.as_deref())
+            .filter_map(|track| track.provider_id())
     }
 }
 
@@ -145,11 +152,11 @@ impl About {
         match head {
             Head::Album(album) => Self::Set {
                 name: album.name.clone().into(),
-                target: Target::Album(album.id.clone().into()),
+                target: Target::Album(album.id.text().into()),
             },
             Head::Playlist(playlist) => Self::Set {
                 name: playlist.name.clone().into(),
-                target: Target::Playlist(playlist.id.clone().into()),
+                target: Target::Playlist(playlist.id.text().into()),
             },
         }
     }
@@ -203,8 +210,9 @@ pub struct Downloads {
     /// The provider the lists below belong to.
     provider: Option<&'static str>,
     tracks: HashMap<String, Entry>,
-    sets: HashMap<(Collection, String), Set>,
-    /// The songs picked one by one this run, so the list of running downloads can name them.
+    sets: HashMap<(Collection, ItemId), Set>,
+    /// The songs picked one by one this run while they are still to download, so the list of
+    /// running downloads can name them. A song leaves once it is in or taken off.
     songs: HashMap<String, Track>,
     queue: VecDeque<String>,
     /// The downloads under way, each with how far it has got.
@@ -234,14 +242,14 @@ pub struct Downloads {
     /// line when the network returns.
     stalled: HashSet<String>,
     /// Fetches the tracks of an album or playlist asked for from a menu, which has none to hand.
-    fetching: HashMap<String, Task<()>>,
+    fetching: HashMap<ItemId, Task<()>>,
     restore: Option<Task<()>>,
     /// The pass rewriting downloads made before their provider kept plain files.
     unsealing: Option<Task<()>>,
     /// Whether that pass is owed after a sign-in, once there is an engine to run it through.
     unsealed: bool,
     /// Downloaded playlists waiting to be listed again, in the order they were asked for.
-    owed: VecDeque<String>,
+    owed: VecDeque<ItemId>,
     /// Lists the owed playlists one after another and catches each download up with it.
     syncing: Option<Task<()>>,
     /// Holds back a sync that a change in Sonora asked for until the changes stop coming.
@@ -313,7 +321,7 @@ impl Downloads {
         // A downloaded playlist changed in Sonora downloads what was added to it.
         cx.subscribe(library, |this, _, event, cx| match event {
             LibraryEvent::TrackAdded { playlist }
-            | LibraryEvent::TrackDropped { playlist, .. }
+            | LibraryEvent::TracksDropped { playlist, .. }
             | LibraryEvent::PlaylistChanged(playlist)
             | LibraryEvent::PlaylistChangedRemotely(playlist, _) => {
                 this.sync_soon([playlist.clone()], cx)
@@ -394,8 +402,8 @@ impl Downloads {
     /// Where a downloaded album or playlist stands, taken from the tracks in it that can be
     /// downloaded. A track that failed is skipped, so the rest still finish the set, and the set
     /// only fails when every track did. `None` when it was never downloaded as a whole.
-    pub fn set(&self, kind: Collection, id: &str) -> Option<Progress> {
-        let set = self.sets.get(&(kind, id.to_owned()))?;
+    pub fn set(&self, kind: Collection, id: &ItemId) -> Option<Progress> {
+        let set = self.sets.get(&(kind, id.clone()))?;
         let states: Vec<Progress> = self
             .counted(set)
             .map(|id| self.track(id).unwrap_or(Progress::Failed))
@@ -415,8 +423,8 @@ impl Downloads {
     }
 
     /// How many of a downloaded set's tracks are in, and how many of them can be downloaded.
-    pub fn counts(&self, kind: Collection, id: &str) -> Option<(usize, usize)> {
-        let set = self.sets.get(&(kind, id.to_owned()))?;
+    pub fn counts(&self, kind: Collection, id: &ItemId) -> Option<(usize, usize)> {
+        let set = self.sets.get(&(kind, id.clone()))?;
         let ids = self.counted(set);
         let done = ids.clone().filter(|id| self.has(id)).count();
         Some((done, ids.count()))
@@ -440,12 +448,17 @@ impl Downloads {
             .active_sets()
             .map(|(_, set)| {
                 let (name, id, cover, subject) = match &set.head {
-                    Head::Album(album) => (&album.name, &album.id, &album.cover, Subject::Album),
+                    Head::Album(album) => (
+                        &album.name,
+                        &album.id,
+                        &album.cover,
+                        Subject::Album(album.id.clone()),
+                    ),
                     Head::Playlist(playlist) => (
                         &playlist.name,
                         &playlist.id,
                         &playlist.cover,
-                        Subject::Playlist,
+                        Subject::Playlist(playlist.id.clone()),
                     ),
                 };
                 let mut left: Vec<Pending> = set
@@ -457,7 +470,7 @@ impl Downloads {
                 left.sort_by_key(|pending| !pending.running);
                 Active {
                     subject,
-                    id: id.clone(),
+                    id: id.to_string(),
                     cover: cover.clone(),
                     name: name.clone().into(),
                     left,
@@ -473,7 +486,7 @@ impl Downloads {
                 Some(Active {
                     subject: Subject::Song,
                     id: id.clone(),
-                    cover: track.cover.clone(),
+                    cover: track.cover.as_deref().map(str::to_owned),
                     name: track.name.clone().into(),
                     left: vec![pending],
                 })
@@ -531,7 +544,7 @@ impl Downloads {
     }
 
     /// The albums and playlists with a track still waiting or running.
-    fn active_sets(&self) -> impl Iterator<Item = (&(Collection, String), &Set)> {
+    fn active_sets(&self) -> impl Iterator<Item = (&(Collection, ItemId), &Set)> {
         self.sets.iter().filter(|((kind, id), _)| {
             matches!(
                 self.set(*kind, id),
@@ -547,7 +560,7 @@ impl Downloads {
 
     /// A track as the list of running downloads shows it, or `None` once it is in or failed.
     fn pending(&self, track: &Track) -> Option<Pending> {
-        let id = track.id.as_deref().filter(|id| self.on_its_way(id))?;
+        let id = track.provider_id().filter(|id| self.on_its_way(id))?;
         Some(Pending {
             id: id.to_owned(),
             name: track.name.clone().into(),
@@ -559,8 +572,8 @@ impl Downloads {
 
     /// How much of a downloaded album or playlist is in, from 0 to 1, counting the part of each
     /// running track that has arrived.
-    pub fn share(&self, kind: Collection, id: &str) -> f32 {
-        let Some(set) = self.sets.get(&(kind, id.to_owned())) else {
+    pub fn share(&self, kind: Collection, id: &ItemId) -> f32 {
+        let Some(set) = self.sets.get(&(kind, id.clone())) else {
             return 0.;
         };
         self.portion(self.counted(set))
@@ -593,7 +606,7 @@ impl Downloads {
     }
 
     /// The ids of the artists credited on a downloaded album or playlist or on any of its tracks.
-    pub fn credited(&self) -> impl Iterator<Item = &str> {
+    pub fn credited(&self) -> impl Iterator<Item = &ItemId> {
         self.sets
             .values()
             .flat_map(|set| {
@@ -602,26 +615,27 @@ impl Downloads {
                     Head::Playlist(_) => &[],
                 };
                 head.iter()
-                    .chain(set.tracks.iter().flat_map(|track| &track.artist_refs))
+                    .chain(set.tracks.iter().flat_map(|track| track.artist_refs.iter()))
             })
-            .filter_map(|artist| artist.id.as_deref())
+            .filter_map(|artist| artist.id.as_ref())
     }
 
     /// The downloaded copy of an album page, for when the provider is out of reach.
-    pub fn album_detail(&self, id: &str) -> Option<AlbumDetail> {
-        let set = self.sets.get(&(Collection::Album, id.to_owned()))?;
+    pub fn album_detail(&self, id: &ItemId) -> Option<AlbumDetail> {
+        let set = self.sets.get(&(Collection::Album, id.clone()))?;
         let Head::Album(album) = &set.head else {
             return None;
         };
         Some(AlbumDetail {
             album: album.clone(),
             tracks: set.tracks.clone(),
+            release_at: None,
         })
     }
 
     /// The downloaded copy of a playlist page, for when the provider is out of reach.
-    pub fn playlist_detail(&self, id: &str) -> Option<PlaylistDetail> {
-        let set = self.sets.get(&(Collection::Playlist, id.to_owned()))?;
+    pub fn playlist_detail(&self, id: &ItemId) -> Option<PlaylistDetail> {
+        let set = self.sets.get(&(Collection::Playlist, id.clone()))?;
         let Head::Playlist(playlist) = &set.head else {
             return None;
         };
@@ -643,14 +657,17 @@ impl Downloads {
         let tracks: Vec<Track> = tracks.into_iter().filter(downloadable).collect();
         for track in &tracks {
             self.enlist(track, true);
-            if let Some(id) = track.id.clone() {
+            // a song already in never finishes again, so its name would stay for good
+            if let Some(id) = track.provider_id().map(str::to_owned)
+                && self.tracks.get(&id).is_some_and(|entry| !entry.done)
+            {
                 self.songs.insert(id, track.clone());
             }
         }
         let about = match tracks.as_slice() {
-            [track] => track.id.as_ref().map(|id| About::Song {
+            [track] => track.provider_id().map(|id| About::Song {
                 name: track.name.clone().into(),
-                target: Target::Song(id.clone().into()),
+                target: Target::Song(id.to_owned().into()),
             }),
             [] => None,
             tracks => Some(About::Songs(tracks.len())),
@@ -680,21 +697,21 @@ impl Downloads {
 
     /// Downloads an album named from a menu, fetching its tracks first.
     pub fn download_album_by_id(&mut self, album: &Album, cx: &mut Context<Self>) {
-        let Some(catalog) = self.session.read(cx).catalog(&album.id) else {
+        let Some(catalog) = self.session.read(cx).catalog(Shelf::of(&album.id)) else {
             return;
         };
         let id = album.id.clone();
         Toasts::post(
             About::Set {
                 name: album.name.clone().into(),
-                target: Target::Album(id.clone().into()),
+                target: Target::Album(id.text().into()),
             }
             .started(),
             cx,
         );
         let request = self.io.spawn({
             let id = id.clone();
-            async move { catalog.album(&id).await }
+            async move { catalog.album(id.as_str()).await }
         });
         let task = cx.spawn(async move |this, cx| {
             let loaded = join(request).await;
@@ -717,14 +734,14 @@ impl Downloads {
     /// downloading as soon as it arrives, and every later page joins the download as it comes,
     /// so a long playlist does not wait for all of them.
     pub fn download_playlist_by_id(&mut self, playlist: &Playlist, cx: &mut Context<Self>) {
-        let Some(catalog) = self.session.read(cx).catalog(&playlist.id) else {
+        let Some(catalog) = self.session.read(cx).catalog(Shelf::of(&playlist.id)) else {
             return;
         };
         let id = playlist.id.clone();
         Toasts::post(
             About::Set {
                 name: playlist.name.clone().into(),
-                target: Target::Playlist(id.clone().into()),
+                target: Target::Playlist(id.text().into()),
             }
             .started(),
             cx,
@@ -733,7 +750,7 @@ impl Downloads {
         let task = cx.spawn(async move |this, cx| {
             let first = io.spawn({
                 let (catalog, id) = (catalog.clone(), id.clone());
-                async move { catalog.playlist(&id).await }
+                async move { catalog.playlist(id.as_str()).await }
             });
             let first = join(first).await;
             let mut next = this
@@ -789,7 +806,7 @@ impl Downloads {
         for ((kind, id), set) in &mut self.sets {
             let before = set.tracks.len();
             set.tracks
-                .retain(|track| !track.id.as_deref().is_some_and(|id| gone.contains(id)));
+                .retain(|track| !track.provider_id().is_some_and(|id| gone.contains(id)));
             match (set.tracks.len() == before, set.tracks.is_empty()) {
                 (true, _) => {}
                 (false, true) => emptied.push((*kind, id.clone())),
@@ -802,10 +819,10 @@ impl Downloads {
         self.drop_tracks(provider, ids, cx);
         self.write(move |store| {
             for (kind, id, set) in &kept {
-                store.keep_set(provider, *kind, id, set)?;
+                store.keep_set(provider, *kind, id.as_str(), set)?;
             }
             for (kind, id) in &emptied {
-                store.forget_set(provider, *kind, id)?;
+                store.forget_set(provider, *kind, id.as_str())?;
             }
             Ok(())
         });
@@ -814,11 +831,11 @@ impl Downloads {
     }
 
     /// Removes a downloaded album or playlist, and every track of it nothing else keeps.
-    pub fn remove_set(&mut self, kind: Collection, id: &str, cx: &mut Context<Self>) {
+    pub fn remove_set(&mut self, kind: Collection, id: &ItemId, cx: &mut Context<Self>) {
         let Some(provider) = self.provider else {
             return;
         };
-        let key = (kind, id.to_owned());
+        let key = (kind, id.clone());
         let Some(set) = self.sets.remove(&key) else {
             return;
         };
@@ -826,12 +843,12 @@ impl Downloads {
         let gone: Vec<String> = set
             .tracks
             .iter()
-            .filter_map(|track| track.id.clone())
+            .filter_map(|track| track.provider_id().map(str::to_owned))
             .filter(|id| !held.contains(id))
             .filter(|id| !self.tracks.get(id).is_some_and(|entry| entry.single))
             .collect();
         self.drop_tracks(provider, &gone, cx);
-        let id = id.to_owned();
+        let id = id.to_string();
         self.write(move |store| store.forget_set(provider, kind, &id));
         cx.emit(DownloadsChanged);
         cx.notify();
@@ -841,6 +858,7 @@ impl Downloads {
     /// removed again as they end.
     pub fn remove_all(&mut self, cx: &mut Context<Self>) {
         self.tracks.clear();
+        self.songs.clear();
         self.sets.clear();
         self.queue.clear();
         for (_, run) in self.running.drain() {
@@ -858,7 +876,7 @@ impl Downloads {
     }
 
     /// The ids of the downloaded playlists.
-    fn playlists(&self) -> Vec<String> {
+    fn playlists(&self) -> Vec<ItemId> {
         self.sets
             .keys()
             .filter(|(kind, _)| *kind == Collection::Playlist)
@@ -890,8 +908,8 @@ impl Downloads {
 
     /// Lists those of `playlists` that are downloaded again once changes stop coming for
     /// `SYNC_SETTLE`.
-    fn sync_soon(&mut self, playlists: impl IntoIterator<Item = String>, cx: &mut Context<Self>) {
-        let playlists: Vec<String> = playlists
+    fn sync_soon(&mut self, playlists: impl IntoIterator<Item = ItemId>, cx: &mut Context<Self>) {
+        let playlists: Vec<ItemId> = playlists
             .into_iter()
             .filter(|id| self.sets.contains_key(&(Collection::Playlist, id.clone())))
             .collect();
@@ -909,7 +927,7 @@ impl Downloads {
         }));
     }
 
-    fn owe(&mut self, playlists: Vec<String>) {
+    fn owe(&mut self, playlists: Vec<ItemId>) {
         for id in playlists {
             if !self.owed.contains(&id) {
                 self.owed.push_back(id);
@@ -932,7 +950,7 @@ impl Downloads {
             {
                 let listed = join(io.spawn({
                     let id = id.clone();
-                    async move { list_whole(&catalog, &id).await }
+                    async move { list_whole(&catalog, id.as_str()).await }
                 }))
                 .await;
                 let applied = this.update(cx, |this, cx| match listed {
@@ -956,7 +974,7 @@ impl Downloads {
     /// none is left the sync ends in the same update, so a playlist owed later starts a new one.
     /// A playlist whose first listing is still running is skipped, since that one is fresh. The
     /// rest stay owed while the network is gone or the account is not signed in yet.
-    fn next_owed(&mut self, cx: &mut Context<Self>) -> Option<(String, Arc<CatalogSource>)> {
+    fn next_owed(&mut self, cx: &mut Context<Self>) -> Option<(ItemId, Arc<CatalogSource>)> {
         while !Network::lost(cx) {
             let Some(id) = self.owed.pop_front() else {
                 break;
@@ -966,7 +984,7 @@ impl Downloads {
             {
                 continue;
             }
-            let Some(catalog) = self.session.read(cx).catalog(&id) else {
+            let Some(catalog) = self.session.read(cx).catalog(Shelf::of(&id)) else {
                 self.owed.push_front(id);
                 break;
             };
@@ -1002,7 +1020,7 @@ impl Downloads {
         let gone: Vec<String> = kept
             .tracks
             .iter()
-            .filter_map(|track| track.id.clone())
+            .filter_map(|track| track.provider_id().map(str::to_owned))
             .filter(|id| !held.contains(id))
             .filter(|id| !self.tracks.get(id).is_some_and(|entry| entry.single))
             .collect();
@@ -1012,8 +1030,7 @@ impl Downloads {
             .filter(|track| downloadable(track))
             .filter(|track| {
                 track
-                    .id
-                    .as_deref()
+                    .provider_id()
                     .is_some_and(|id| !self.tracks.contains_key(id))
             })
             .cloned()
@@ -1036,7 +1053,7 @@ impl Downloads {
     }
 
     /// Downloads an album or playlist.
-    fn download_set(&mut self, kind: Collection, id: String, set: Set, cx: &mut Context<Self>) {
+    fn download_set(&mut self, kind: Collection, id: ItemId, set: Set, cx: &mut Context<Self>) {
         let Some(provider) = self.provider else {
             return;
         };
@@ -1061,7 +1078,7 @@ impl Downloads {
     fn extend_set(
         &mut self,
         kind: Collection,
-        id: &str,
+        id: &ItemId,
         tracks: Vec<Track>,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -1086,7 +1103,7 @@ impl Downloads {
 
     /// Puts a track on the list and in the line, unless it is there already.
     fn enlist(&mut self, track: &Track, single: bool) {
-        let Some(id) = track.id.clone() else {
+        let Some(id) = track.provider_id().map(str::to_owned) else {
             return;
         };
         match self.tracks.get_mut(&id) {
@@ -1113,38 +1130,46 @@ impl Downloads {
     fn persist(
         &mut self,
         provider: &'static str,
-        set: Option<(Collection, String, Set)>,
+        set: Option<(Collection, ItemId, Set)>,
         tracks: Vec<Track>,
     ) {
         let rows: Vec<(String, bool)> = tracks
             .into_iter()
             .filter_map(|track| {
-                let id = track.id?;
+                let id = track.provider_id()?.to_owned();
                 let entry = self.tracks.get(&id)?;
                 Some((id, entry.single))
             })
             .collect();
         self.write(move |store| {
             if let Some((kind, id, set)) = &set {
-                store.keep_set(provider, *kind, id, set)?;
+                store.keep_set(provider, *kind, id.as_str(), set)?;
             }
             store.enlist(provider, &rows)
         });
     }
 
+    /// The interval the provider wants between starting downloads, zero when it takes bursts.
+    fn download_gap(&self, cx: &App) -> Duration {
+        self.session
+            .read(cx)
+            .features_of(Shelf::Streaming)
+            .get::<DownloadGap>()
+            .map_or(Duration::ZERO, |gap| gap.0)
+    }
+
     /// Starts the next downloads in line, as many as may run at once, while there is an engine
-    /// to fetch through and a network to fetch from.
+    /// to fetch through, a network to fetch from, and the engine can download at all. Soloist
+    /// cannot, so what waits stays queued while it plays.
     fn pump(&mut self, cx: &mut Context<Self>) {
-        if Network::lost(cx) || self.provider.is_none() {
+        if Network::lost(cx) || self.provider.is_none() || !self.session.read(cx).downloads() {
             return;
         }
         if let Some(until) = self.resting.filter(|until| *until > Instant::now()) {
             return self.wake_at(until, cx);
         }
         // A provider that refuses bursts gets its downloads one at a time.
-        let gap = self
-            .pace
-            .unwrap_or_else(|| self.session.read(cx).capabilities().download_gap);
+        let gap = self.pace.unwrap_or_else(|| self.download_gap(cx));
         let at_once = match gap.is_zero() {
             true => AT_ONCE,
             false => 1,
@@ -1228,7 +1253,7 @@ impl Downloads {
             return;
         }
         self.running.remove(&id);
-        let initial_gap = self.session.read(cx).capabilities().download_gap;
+        let initial_gap = self.download_gap(cx);
         match fetched {
             Ok(()) => {
                 self.refusals = 0;
@@ -1244,6 +1269,7 @@ impl Downloads {
                 if self.finished_at.len() > PACE_WINDOW {
                     self.finished_at.pop_front();
                 }
+                self.songs.remove(&id);
                 if let Some(entry) = self.tracks.get_mut(&id)
                     && let Some(provider) = self.provider
                 {
@@ -1332,8 +1358,8 @@ impl Downloads {
 
     /// Cancels the download of an album or playlist the listener stopped from the list of running
     /// downloads, removing its tracks, and puts up a toast that says so.
-    pub fn cancel_set(&mut self, kind: Collection, id: &str, cx: &mut Context<Self>) {
-        let Some(set) = self.sets.get(&(kind, id.to_owned())) else {
+    pub fn cancel_set(&mut self, kind: Collection, id: &ItemId, cx: &mut Context<Self>) {
+        let Some(set) = self.sets.get(&(kind, id.clone())) else {
             return;
         };
         let about = About::of(&set.head);
@@ -1347,7 +1373,7 @@ impl Downloads {
     /// it stopped.
     pub fn cancel_all(&mut self, cx: &mut Context<Self>) {
         let stopped = self.remaining().map_or(0, |remaining| remaining.songs);
-        let sets: Vec<(Collection, String)> =
+        let sets: Vec<(Collection, ItemId)> =
             self.active_sets().map(|(key, _)| key.clone()).collect();
         let songs: Vec<String> = self
             .songs
@@ -1378,6 +1404,7 @@ impl Downloads {
         let playback = self.playback.read(cx);
         for id in ids {
             self.tracks.remove(id);
+            self.songs.remove(id);
             if let Some(run) = self.running.remove(id) {
                 self.abandoned.insert(run.serial, run.task);
             }
@@ -1395,7 +1422,11 @@ impl Downloads {
     fn held_by_sets(&self) -> HashSet<String> {
         self.sets
             .values()
-            .flat_map(|set| set.tracks.iter().filter_map(|track| track.id.clone()))
+            .flat_map(|set| {
+                set.tracks
+                    .iter()
+                    .filter_map(|track| track.provider_id().map(str::to_owned))
+            })
             .collect()
     }
 
@@ -1461,8 +1492,11 @@ impl Downloads {
                     }
                     Err(error) => log::warn!("downloads: cannot read the list: {error:#}"),
                 }
-                // A phone keeps every download as a file, so the ones still sealed are rewritten too.
-                this.unsealed = this.session.read(cx).capabilities().plain_downloads
+                this.unsealed = this
+                    .session
+                    .read(cx)
+                    .features_of(Shelf::Streaming)
+                    .has::<PlainDownloads>()
                     || music::vault::PLAIN_DOWNLOADS;
                 this.unseal(cx);
                 this.pump(cx);
@@ -1474,6 +1508,8 @@ impl Downloads {
         }));
     }
 
+    /// Forgets the lists of the provider that was up. The names of songs picked one by one stay,
+    /// since the list read when that provider is back names only their ids.
     fn clear(&mut self, cx: &mut Context<Self>) {
         self.provider = None;
         self.tracks.clear();
@@ -1549,20 +1585,16 @@ pub fn downloaded(id: &str, cx: &App) -> bool {
         .is_some_and(|sonora| sonora.downloads.read(cx).has(id))
 }
 
-/// Whether a track can be downloaded at all. It has to play, have an id and come from the
-/// streaming provider rather than from disk.
+/// Whether a track can be downloaded at all. It has to play and be a song of the streaming
+/// provider rather than a file on disk or a station.
 fn downloadable(track: &Track) -> bool {
-    track.playable
-        && track
-            .id
-            .as_deref()
-            .is_some_and(|id| !music::is_local_id(id))
+    track.playable && track.provider_id().is_some()
 }
 
 /// What was downloaded from one provider, as read back from disk.
 struct Restored {
     tracks: Vec<(String, bool, bool)>,
-    sets: Vec<(Collection, String, Set)>,
+    sets: Vec<(Collection, ItemId, Set)>,
 }
 
 #[derive(Clone)]
@@ -1617,7 +1649,7 @@ impl Store {
                         );
                     })
                     .ok()?;
-                Some((kind, id, set))
+                Some((kind, ItemId::provider(id), set))
             })
             .collect();
         Ok(Restored { tracks, sets })
@@ -1718,14 +1750,24 @@ async fn list_whole(catalog: &CatalogSource, id: &str) -> Result<PlaylistDetail>
 
 /// Whether two copies of a set would be kept the same, which spares a sync that found
 /// nothing new the write.
+/// Whether a fresh listing holds what the kept set already stores. A playlist's revision is never
+/// stored, so it is left out of the comparison.
 fn same(kept: &Set, fresh: &Set) -> bool {
-    match (serde_json::to_string(kept), serde_json::to_string(fresh)) {
-        (Ok(kept), Ok(fresh)) => kept == fresh,
+    let head = match (&kept.head, &fresh.head) {
+        (Head::Album(kept), Head::Album(fresh)) => kept == fresh,
+        (Head::Playlist(kept), Head::Playlist(fresh)) => {
+            let kept = Playlist {
+                revision: fresh.revision.clone(),
+                ..kept.clone()
+            };
+            kept == *fresh
+        }
         _ => false,
-    }
+    };
+    head && kept.tracks == fresh.tracks
 }
 
-fn album_set(detail: AlbumDetail) -> (String, Set) {
+fn album_set(detail: AlbumDetail) -> (ItemId, Set) {
     let id = detail.album.id.clone();
     let set = Set {
         head: Head::Album(detail.album),
@@ -1734,7 +1776,7 @@ fn album_set(detail: AlbumDetail) -> (String, Set) {
     (id, set)
 }
 
-fn playlist_set(detail: PlaylistDetail) -> (String, Set) {
+fn playlist_set(detail: PlaylistDetail) -> (ItemId, Set) {
     let id = detail.playlist.id.clone();
     let set = Set {
         head: Head::Playlist(detail.playlist),

@@ -10,14 +10,14 @@ use gpui::{Window, deferred, div, linear_color_stop, linear_gradient};
 use input::WORKSPACE_CONTEXT;
 use state::{AppSettings, Playback, Queue, SideTab, Sonora};
 use ui::{
-    Activate, ActiveTheme as _, Deselect, Entrance, Remove, SelectNext, SelectPrevious, Sprung,
-    VeilEdge, entering, shown_listing, veil, veiled,
+    Activate, ActiveTheme as _, Deselect, Entrance, Listing, PageDown, PageUp, Remove,
+    SelectAllRows, SelectFirst, SelectLast, SelectNext, SelectPrevious, Sprung, VeilEdge, VeilRamp,
+    Veiled as _, shown_listing, veil,
 };
 
 use crate::chrome::{
     AppNotice, Chrome, Held, PlayerBar, SidebarLeft, SidebarRight, TitleBarOptions, sheet_frame,
 };
-use crate::shared::menus::CardMenu;
 use crate::shells::Shell;
 
 /// How close in pixels a sliding sidebar has to come to its width to count as landed.
@@ -29,15 +29,19 @@ const SLIDE: SpringConfig = ui::spring(0.2, 0.);
 const SHIFT_REST: f32 = 0.002;
 /// How tall the band the page fades out through under the island stands, as a multiple of the
 /// island's bar, and how far the page blurs at its foot.
-const ISLAND_FADE: f32 = 1.2;
+const ISLAND_FADE: f32 = 2.;
 const ISLAND_BLUR: Pixels = px(6.);
+/// How far towards the sheet's colour the page fades at the window's foot.
+const ISLAND_HAZE: f32 = 0.5;
+/// How many straight pieces the eased fade under the island is drawn in, since a gradient only
+/// runs straight between two stops.
+const HAZE_PIECES: usize = 8;
 
 pub(crate) struct Workspace {
     sidebar: Entity<SidebarLeft>,
     player_bar: Entity<PlayerBar>,
     settings: Entity<AppSettings>,
     sidebar_right: Entity<SidebarRight>,
-    card_menu: Entity<CardMenu>,
     notice: Entity<AppNotice>,
     content: AnyView,
     /// A screen's own header, floated over the top of the page and outside its transition.
@@ -107,7 +111,6 @@ impl Workspace {
             player_bar,
             settings,
             sidebar_right,
-            card_menu: CardMenu::entity(cx),
             notice: cx.new(AppNotice::new),
             content,
             header: None,
@@ -462,36 +465,16 @@ impl Render for Workspace {
             .min_h_0()
             .key_context(super::shell_context(WORKSPACE_CONTEXT))
             .track_focus(&self.focus)
-            .on_action(|_: &SelectNext, window, cx| {
-                if let Some(table) = shown_listing(cx) {
-                    table.select_next(window, cx);
-                    cx.stop_propagation();
-                }
-            })
-            .on_action(|_: &SelectPrevious, window, cx| {
-                if let Some(table) = shown_listing(cx) {
-                    table.select_previous(window, cx);
-                    cx.stop_propagation();
-                }
-            })
-            .on_action(|_: &Deselect, _, cx| {
-                if let Some(table) = shown_listing(cx) {
-                    table.deselect(cx);
-                    cx.stop_propagation();
-                }
-            })
-            .on_action(|_: &Activate, _, cx| {
-                if let Some(table) = shown_listing(cx) {
-                    table.activate(cx);
-                    cx.stop_propagation();
-                }
-            })
-            .on_action(|_: &Remove, _, cx| {
-                if let Some(table) = shown_listing(cx) {
-                    table.remove(cx);
-                    cx.stop_propagation();
-                }
-            })
+            .on_action(on_listing_focus::<SelectNext>(Listing::select_next))
+            .on_action(on_listing_focus::<SelectPrevious>(Listing::select_previous))
+            .on_action(on_listing_focus::<PageDown>(Listing::page_down))
+            .on_action(on_listing_focus::<PageUp>(Listing::page_up))
+            .on_action(on_listing_focus::<SelectFirst>(Listing::select_first))
+            .on_action(on_listing_focus::<SelectLast>(Listing::select_last))
+            .on_action(on_listing_focus::<SelectAllRows>(Listing::select_all))
+            .on_action(on_listing::<Deselect>(Listing::deselect))
+            .on_action(on_listing::<Activate>(Listing::activate))
+            .on_action(on_listing::<Remove>(Listing::remove))
             .child(
                 div()
                     .relative()
@@ -502,6 +485,20 @@ impl Render for Workspace {
                     // stacks the alpha of every fill laid over another, so there each sidebar and
                     // the sheet paint only their own part of it.
                     .when(!theme.transparent, |this| this.bg(theme.sidebar))
+                    // The right sidebar comes after the sheet, so a blur on the page would find
+                    // nothing painted beside its right edge yet and let the desktop through
+                    // there. Its fill is laid first instead.
+                    .when(theme.transparent && right > Pixels::ZERO, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right_0()
+                                .w(right)
+                                .bg(theme.sidebar),
+                        )
+                    })
                     .when(!overlay, |this| this.child(sidebar))
                     .child(
                         div()
@@ -539,8 +536,8 @@ impl Render for Workspace {
                                             .flex()
                                             .flex_col()
                                             .map(|this| match dissolving {
-                                                true => entering(this, hidden),
-                                                false => veiled(this, hidden),
+                                                true => this.entering(hidden),
+                                                false => this.veiled(hidden),
                                             })
                                             .child(content),
                                     )
@@ -590,7 +587,6 @@ impl Render for Workspace {
             // Deferred so the cards sit above the sidebars' resize grips. The root draws the
             // dialogs after the shell, so those still cover them.
             .child(deferred(self.notice.clone()))
-            .child(self.card_menu.clone())
     }
 }
 
@@ -627,13 +623,22 @@ fn slid(
         .into_any_element()
 }
 
-/// The band at the foot of the sheet that the island floats over. The page blurs and fades into
-/// the sheet's colour towards the window's edge, so what scrolls under the island passes behind
-/// it rather than through it. The part as tall as the island's bar takes no hover or click, so
-/// nothing lights up around the pill, though the page still scrolls there.
+/// The band at the foot of the sheet that the island floats over. The page blurs and fades part
+/// of the way into the sheet's colour towards the window's edge, both easing in and out, so what
+/// scrolls under the island passes behind it rather than through it. A see-through window only
+/// blurs, since its colour laid over the sheet's own fill would darken the foot into a shadow.
+/// The part as tall as the island's bar takes no hover or click, so nothing lights up around the
+/// pill, though the page still scrolls there.
 fn island_fade(bar: Pixels, window: &Window, cx: &App) -> Div {
-    let background = cx.theme().background;
+    let theme = cx.theme();
+    let background = theme.background;
     let band = bar * ISLAND_FADE;
+    let edges: Vec<Pixels> = (0..=HAZE_PIECES)
+        .map(|piece| ui::snapped(band * (piece as f32 / HAZE_PIECES as f32), window))
+        .collect();
+    let haze = |at: usize| {
+        background.opacity(ISLAND_HAZE * VeilRamp::Gentle.at(at as f32 / HAZE_PIECES as f32))
+    };
     div()
         .absolute()
         .left_0()
@@ -642,17 +647,33 @@ fn island_fade(bar: Pixels, window: &Window, cx: &App) -> Div {
         .h(band)
         .child(veil(
             VeilEdge::Bottom,
+            VeilRamp::Gentle,
             band,
             ISLAND_BLUR,
             background,
             Corners::default(),
             window,
         ))
-        .child(div().absolute().inset_0().bg(linear_gradient(
-            180.,
-            linear_color_stop(background.opacity(0.), 0.),
-            linear_color_stop(background, 1.),
-        )))
+        .when(!theme.transparent, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .children((0..HAZE_PIECES).map(|piece| {
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .h(edges[piece + 1] - edges[piece])
+                            .bg(linear_gradient(
+                                180.,
+                                linear_color_stop(haze(piece), 0.),
+                                linear_color_stop(haze(piece + 1), 1.),
+                            ))
+                    })),
+            )
+        })
         .child(
             div()
                 .id("island-guard")
@@ -663,4 +684,27 @@ fn island_fade(bar: Pixels, window: &Window, cx: &App) -> Div {
                 .h(bar)
                 .block_mouse_except_scroll(),
         )
+}
+
+fn on_listing_focus<A: gpui::Action>(
+    run: fn(&(dyn Listing + 'static), &mut Window, &mut App),
+) -> impl Fn(&A, &mut Window, &mut App) {
+    move |_, window, cx| {
+        if let Some(table) = shown_listing(cx) {
+            table.focus(window, cx);
+            run(table.as_ref(), window, cx);
+            cx.stop_propagation();
+        }
+    }
+}
+
+fn on_listing<A: gpui::Action>(
+    run: fn(&(dyn Listing + 'static), &mut App),
+) -> impl Fn(&A, &mut Window, &mut App) {
+    move |_, _, cx| {
+        if let Some(table) = shown_listing(cx) {
+            run(table.as_ref(), cx);
+            cx.stop_propagation();
+        }
+    }
 }

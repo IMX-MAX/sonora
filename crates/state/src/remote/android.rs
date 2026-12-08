@@ -39,9 +39,9 @@ impl Controls {
     pub fn describe(&mut self, track: Option<&Track>, cover: Option<&str>, _cx: &App) {
         let (title, artist, album, duration_ms) = match track {
             Some(track) => (
-                track.name.as_str(),
-                track.artists.as_str(),
-                track.album.as_str(),
+                &*track.name,
+                &*track.artists,
+                &*track.album,
                 i64::try_from(track.duration.as_millis()).unwrap_or(0),
             ),
             None => ("", "", "", 0),

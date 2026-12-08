@@ -31,15 +31,15 @@ Stream from your favorite services and play local files — all in one **native*
     <table>
       <tr>
         <td colspan="2">
-          <img width="1556" height="967" alt="image" src="https://github.com/user-attachments/assets/c797cb19-9631-45b0-91b6-695f28f4143d" />
+          <img width="1660" height="1030" alt="Fullscreen lyrics of The Emptiness Machine" src="./.github/screenshots/now-playing.png" />
         </td>
       </tr>
       <tr>
         <td width="50%">
-          <img width="1555" height="966" alt="image" src="https://github.com/user-attachments/assets/b556bcd0-2823-485f-83f3-41e1099fdc45" />
+          <img width="1660" height="1030" alt="The Eternal Blue album with the queue open" src="./.github/screenshots/album.png" />
         </td>
         <td width="50%">
-          <img width="1555" height="966" alt="image" src="https://github.com/user-attachments/assets/f27400ab-9264-4d82-9a70-e0a60e0c3a5f" />
+          <img width="1660" height="1030" alt="The Kinokoteikoku artist page with romanized lyrics" src="./.github/screenshots/artist.png" />
         </td>
       </tr>
     </table>
@@ -67,12 +67,6 @@ Install with [Brew](https://brew.sh/):
 
 ```sh
 brew install --cask nolight132/tap/sonora
-```
-
-After installing (thanks Apple):
-
-```sh
-xattr -dr com.apple.quarantine /Applications/Sonora.app
 ```
 
 Or install the [disk image](https://github.com/sonorahq/sonora/releases/latest), which updates itself.
@@ -214,24 +208,26 @@ Discord is the primary one, but we do have a Matrix bridge.
 
 | Language | Translated | Coverage |
 | --- | --- | --- |
-| English (`en-US`) | 1425/1425 | 100% |
-| Deutsch (`de`) | 1017/1425 | 71% |
-| Español (`es`) | 1017/1425 | 71% |
-| Français (`fr`) | 1017/1425 | 71% |
-| Italiano (`it`) | 1406/1425 | 99% |
-| Bahasa Indonesia (`id`) | 1318/1425 | 92% |
-| 日本語 (`ja`) | 1015/1425 | 71% |
-| 한국어 (`ko`) | 1406/1425 | 99% |
-| Русский (`ru`) | 1139/1425 | 80% |
-| Українська (`uk`) | 1018/1425 | 71% |
-| Polski (`pl`) | 1018/1425 | 71% |
-| Čeština (`cs`) | 1015/1425 | 71% |
-| Português (Brasil) (`pt-BR`) | 1328/1425 | 93% |
-| Português (Portugal) (`pt-PT`) | 1015/1425 | 71% |
-| 简体中文 (`zh-CN`) | 1015/1425 | 71% |
-| Türkçe (`tr`) | 1324/1425 | 93% |
-| Shqip (`sq`) | 1015/1425 | 71% |
-| Tiếng Việt (`vi`) | 1236/1425 | 87% |
+| English (`en-US`) | 1595/1595 | 100% |
+| Deutsch (`de`) | 1437/1595 | 90% |
+| Español (`es`) | 1479/1595 | 93% |
+| Català (`ca`) | 1448/1595 | 91% |
+| Français (`fr`) | 1415/1595 | 89% |
+| Italiano (`it`) | 1415/1595 | 89% |
+| Bahasa Indonesia (`id`) | 1469/1595 | 92% |
+| 日本語 (`ja`) | 1415/1595 | 89% |
+| 한국어 (`ko`) | 1578/1595 | 99% |
+| Русский (`ru`) | 1438/1595 | 90% |
+| Українська (`uk`) | 1434/1595 | 90% |
+| Polski (`pl`) | 1415/1595 | 89% |
+| Čeština (`cs`) | 1516/1595 | 95% |
+| Português (Brasil) (`pt-BR`) | 1415/1595 | 89% |
+| Português (Portugal) (`pt-PT`) | 1415/1595 | 89% |
+| 简体中文 (`zh-CN`) | 1415/1595 | 89% |
+| Türkçe (`tr`) | 1415/1595 | 89% |
+| Shqip (`sq`) | 1415/1595 | 89% |
+| Tiếng Việt (`vi`) | 1415/1595 | 89% |
+| فارسی (`fa`) | 1512/1595 | 95% |
 
 <!-- i18n:end -->
 
@@ -250,7 +246,6 @@ Discord is the primary one, but we do have a Matrix bridge.
 Sonora is built with the help of some incredible open-source projects, including:
 
 - [Zed](https://github.com/zed-industries/zed) — a wonderful editor (~~ab~~)used by all core team members. Conveniently provides `gpui` — their native Rust rendering stack.
-- [librespot](https://github.com/librespot-org/librespot) — Spotify playback and library integration.
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) — certain YouTube ideas implemented in [ytmusic-rs](https://github.com/sonorahq/ytmusic-rs) :)
 
 ## Code signing policy
@@ -275,8 +270,7 @@ Copyright (C) 2026 Sonora Contributors.
 Sonora is free software, released under the [GNU General Public License version
 3 or later](COPYING).
 
-Sonora is an unofficial client and is not affiliated with, endorsed by, or
-sponsored by Spotify AB.
+Sonora is an unofficial client.
 
 The binary also embeds the [Inter](https://github.com/rsms/inter) typeface (SIL
 Open Font License 1.1) and four interchangeable icon sets:

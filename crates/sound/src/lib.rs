@@ -14,6 +14,7 @@ pub mod equalizer;
 pub mod export;
 pub mod mp4;
 pub mod output;
+pub mod radio;
 pub mod ranged;
 pub mod sink;
 pub mod spectrum;

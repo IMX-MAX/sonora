@@ -135,9 +135,10 @@ pub trait Styled: Sized {
     }
 
     /// Sets the truncate to prevent text from wrapping and truncate overflowing text with an ellipsis (…) if needed.
+    /// Only the width is clipped, so descenders reaching below a tight line height stay whole.
     /// [Docs](https://tailwindcss.com/docs/text-overflow#truncate)
     fn truncate(self) -> Self {
-        self.overflow_hidden().whitespace_nowrap().text_ellipsis()
+        self.overflow_x_hidden().whitespace_nowrap().text_ellipsis()
     }
 
     /// Sets number of lines to show before truncating the text.
@@ -557,6 +558,15 @@ pub trait Styled: Sized {
         let filter = self.style().filter.get_or_insert_default();
         filter.fade_left = Some(left);
         filter.fade_right = Some(right);
+        self
+    }
+
+    /// Clips this element and its subtree to its rounded corners by painting them into an
+    /// offscreen layer. A content mask only clips to a rectangle, so this is what lets a picture
+    /// or a blur inside follow the element's curve. The element's own drop shadows are clipped
+    /// too.
+    fn clip_corners(mut self) -> Self {
+        self.style().filter.get_or_insert_default().clip_corners = true;
         self
     }
 
