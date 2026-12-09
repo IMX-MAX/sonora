@@ -31,6 +31,8 @@ pub const MENU_CONTEXT: &str = "Menu";
 
 pub(crate) const ESCAPE_KEY: &str = "escape";
 
+/// Whether a finger drives the menus, so a submenu opens from a tap rather than from hover.
+const TOUCH: bool = cfg!(any(target_os = "android", target_os = "ios"));
 const SUBMENU_CLOSE_DELAY: Duration = Duration::from_millis(160);
 const SUBMENU_FALLBACK_WIDTH: Pixels = px(236.);
 const SUBMENU_TOP: Pixels = px(-14.);
@@ -116,6 +118,8 @@ pub struct SubmenuState {
     /// Closes the submenu as soon as the pointer is off both its item and its panel, rather than
     /// after `SUBMENU_CLOSE_DELAY`.
     instant: bool,
+    /// Keeps the submenu open after a tap on its item, since a finger never hovers.
+    pinned: Rc<Cell<bool>>,
 }
 
 impl SubmenuState {
@@ -130,7 +134,21 @@ impl SubmenuState {
     }
 
     fn is_open(&self) -> bool {
-        self.open.get()
+        self.open.get() || self.pinned.get()
+    }
+
+    /// Opens the submenu from a tap on its item, or closes it on a second tap, and closes the
+    /// `siblings` another tap had opened.
+    fn pin(&self, siblings: &[SubmenuState], cx: &mut App) {
+        let pinned = !self.pinned.get();
+        for sibling in siblings {
+            sibling.pinned.set(false);
+        }
+        self.pinned.set(pinned);
+        if !pinned {
+            self.flip.set(None);
+        }
+        cx.refresh_windows();
     }
 
     fn touched(&self) -> bool {
@@ -252,6 +270,7 @@ impl SubmenuState {
     pub fn reset(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.open.set(false);
+        self.pinned.set(false);
         self.near.set([false; NEAR]);
         self.flip.set(None);
         self.held.set(false);
@@ -894,6 +913,7 @@ impl RenderOnce for Menu {
             .iter()
             .filter_map(|item| item.submenu.as_ref().map(|submenu| submenu.state.clone()))
             .collect();
+        let pin_siblings = bounds_guards.clone();
         let viewport_width = window.viewport_size().width;
         let tucked = crate::metrics::tucked(theme.radius, window);
 
@@ -967,6 +987,10 @@ impl RenderOnce for Menu {
                 false => releasing(press, &row_searches),
             });
             let submenu_state = submenu.as_ref().map(|submenu| submenu.state.clone());
+            let pin = submenu_state
+                .clone()
+                .filter(|_| TOUCH && press.is_none() && !disabled);
+            let siblings = pin_siblings.clone();
             let expanded = submenu.as_ref().map(|submenu| submenu.state.is_open());
             let has_artwork = artwork.is_some();
             let leading = leading.filter(|_| !has_artwork && icon.is_none());
@@ -1092,6 +1116,9 @@ impl RenderOnce for Menu {
                 })
                 .when_some(tooltip, |this, key| this.tip(key, Perch::Follow))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when_some(pin, |this, state| {
+                    this.on_click(move |_, _, cx| state.pin(&siblings, cx))
+                })
                 .when_some(press, |this, press| {
                     let released = press.clone();
                     let release_action = press_action.clone();

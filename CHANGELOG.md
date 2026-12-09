@@ -35,6 +35,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- On a touch screen, tapping a menu entry with a submenu, such as Add to playlist, opens its list.
 - Classic, Centered and Compact under Settings, Appearance, Player bar each draw their own player bar on a phone: Centered puts the song in the middle over shuffle and repeat, Compact is one row under the seek line.
 - The remove button on queue songs shows and responds to taps on touch screens.
 - Holding a queue song on Android opens its menu only when you let go without dragging.
