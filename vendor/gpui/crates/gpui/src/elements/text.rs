@@ -3,7 +3,7 @@ use crate::{
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayerFilter, LayoutId,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
     TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
-    WrappedLineLayout, px, register_tooltip_mouse_handlers, set_tooltip_on_window,
+    WrappedLineLayout, is_covered, px, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -604,7 +604,8 @@ struct TextLayoutInner {
 /// painting.
 pub(crate) struct TextMeasure {
     text: SharedString,
-    runs: Vec<TextRun>,
+    /// Inline for the single run of plain text, which would otherwise allocate on every frame.
+    runs: SmallVec<[TextRun; 1]>,
     text_style: TextStyle,
     font_size: Pixels,
     line_height: Pixels,
@@ -847,10 +848,9 @@ impl TextLayout {
                 .to_pixels(font_size.into(), window.rem_size()),
         );
 
-        let runs = if let Some(runs) = runs {
-            runs
-        } else {
-            vec![text_style.to_run(text.len())]
+        let runs = match runs {
+            Some(runs) => SmallVec::from_vec(runs),
+            None => smallvec::smallvec![text_style.to_run(text.len())],
         };
         TextMeasure {
             text,
@@ -1408,12 +1408,18 @@ impl Element for InteractiveText {
                         }
                     });
 
+                    let check_is_covered = Rc::new({
+                        let hitbox = hitbox.clone();
+                        move |window: &Window| is_covered(&hitbox, window)
+                    });
+
                     register_tooltip_mouse_handlers(
                         &active_tooltip,
                         self.tooltip_id,
                         build_tooltip,
                         check_is_hovered,
                         check_is_hovered_during_prepaint,
+                        check_is_covered,
                         interactive_state.long_press_tooltip_active.clone(),
                         None,
                         window,

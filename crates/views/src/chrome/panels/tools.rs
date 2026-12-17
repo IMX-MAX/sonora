@@ -3,12 +3,25 @@
 //! that arranges them ask the tool rather than knowing the item.
 
 use gpui::{App, Window};
-use input::{OpenSearch, ShowMembers, ToggleFullscreen, ToggleLyrics, TogglePowerbar, ToggleQueue};
+use input::{
+    OpenSearch, ShowMembers, ToggleComments, ToggleFullscreen, ToggleLyrics, TogglePowerbar,
+    ToggleQueue,
+};
 use router::{Destination, LibraryTab, NavEntry, SettingsPage, navigate, open_settings};
-use state::{Item, SideTab, Sonora};
+use state::{Item, SideTab, Slot, Sonora};
 
 use crate::chrome::SidebarRight;
 use crate::shared::nav::{any_stations, entry_offered};
+
+/// How an item draws in a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// The button every slot draws its items as, in the slot's own variant.
+    Button,
+    /// A field showing the Fluent key `hint` until something is typed in it. The bar that holds
+    /// it draws the working field and arranging draws it still, at the same size.
+    Field { hint: &'static str },
+}
 
 /// One kind of item a bar can hold. A page item only names its page and the rest follows from
 /// it, while an item that does something else says what a press does and when it is lit.
@@ -53,6 +66,12 @@ pub(crate) trait Tool {
         true
     }
 
+    /// How the item draws in `slot`. An item that looks other than the slot's own buttons there
+    /// says so here, and the bars, their tiles and the drag that arranges them all follow it.
+    fn look(&self, _slot: Slot) -> Look {
+        Look::Button
+    }
+
     /// What a press does. A page item opens its page.
     fn press(&self, _window: &mut Window, cx: &mut App) {
         if let Some(destination) = self.route() {
@@ -83,6 +102,7 @@ pub(crate) fn tool(item: Item) -> &'static dyn Tool {
         Item::Lyrics => &Side(SideTab::Lyrics),
         Item::Queue => &Side(SideTab::Queue),
         Item::Members => &Side(SideTab::Members),
+        Item::Comments => &Side(SideTab::Comments),
         Item::Sessions => &Sessions,
         Item::QuickSearch => &QuickSearch,
         Item::Separator => &Separator,
@@ -105,7 +125,8 @@ impl Tool for Home {
     }
 }
 
-/// The search page, which opens with its field focused.
+/// The search page, which opens with its field focused. In the middle of the title bar it is the
+/// search field itself.
 struct Search;
 
 impl Tool for Search {
@@ -123,6 +144,15 @@ impl Tool for Search {
 
     fn press(&self, window: &mut Window, cx: &mut App) {
         window.dispatch_action(Box::new(OpenSearch), cx);
+    }
+
+    fn look(&self, slot: Slot) -> Look {
+        match slot {
+            Slot::TitleCenter => Look::Field {
+                hint: "search-placeholder",
+            },
+            _ => Look::Button,
+        }
     }
 }
 
@@ -361,6 +391,7 @@ impl Tool for Side {
             SideTab::Lyrics => "lyrics-title",
             SideTab::Queue => "queue-title",
             SideTab::Members => "members-title",
+            SideTab::Comments => "comments-title",
         }
     }
 
@@ -369,12 +400,20 @@ impl Tool for Side {
             SideTab::Lyrics => "icons/mic-vocal.svg",
             SideTab::Queue => "icons/list-music.svg",
             SideTab::Members => "icons/users-round-collaboration.svg",
+            SideTab::Comments => "icons/message-circle.svg",
         }
     }
 
+    /// Lyrics show while they are turned on, and comments only while the song playing can have
+    /// any.
     fn present(&self, window: &Window, cx: &App) -> bool {
+        let sonora = Sonora::global(cx);
         SidebarRight::available(window)
-            && (self.0 != SideTab::Lyrics || Sonora::global(cx).settings.read(cx).lyrics_enabled())
+            && match self.0 {
+                SideTab::Lyrics => sonora.settings.read(cx).lyrics_enabled(),
+                SideTab::Comments => sonora.comments.read(cx).available(cx),
+                SideTab::Queue | SideTab::Members => true,
+            }
     }
 
     fn on(&self, cx: &App) -> Option<bool> {
@@ -387,6 +426,7 @@ impl Tool for Side {
             SideTab::Lyrics => window.dispatch_action(Box::new(ToggleLyrics), cx),
             SideTab::Queue => window.dispatch_action(Box::new(ToggleQueue), cx),
             SideTab::Members => window.dispatch_action(Box::new(ShowMembers), cx),
+            SideTab::Comments => window.dispatch_action(Box::new(ToggleComments), cx),
         }
     }
 }

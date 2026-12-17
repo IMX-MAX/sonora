@@ -219,37 +219,16 @@ pub fn normalize(lines: &mut Vec<LyricsLine>) {
     collapse(&mut normalized);
     unspoof(&mut normalized);
     unwiden(&mut normalized);
-    bracket(&mut normalized);
+    unbracket(&mut normalized);
     recapitalize(&mut normalized);
     *lines = normalized;
 }
 
-/// Wraps every background lane without parentheses of its own in them. The lane keeps its own
-/// text, since providers that trim each word would otherwise lose the spaces between words.
-fn bracket(lines: &mut [LyricsLine]) {
+/// Takes the brackets a source wraps a background lane in off it, since the lane already reads
+/// as one by standing under its line.
+fn unbracket(lines: &mut [LyricsLine]) {
     for lane in lines.iter_mut().flat_map(|line| line.secondary.iter_mut()) {
-        if lane.text.trim().is_empty() || lane.text.contains(['(', ')']) {
-            continue;
-        }
-        let Some(words) = lane
-            .words
-            .as_mut()
-            .filter(|words| words.iter().any(|word| !word.text.trim().is_empty()))
-        else {
-            lane.text = format!("({})", lane.text);
-            continue;
-        };
-        if let Some(first) = words.iter_mut().find(|word| !word.text.trim().is_empty()) {
-            first.text = format!("({}", first.text.trim_start());
-        }
-        if let Some(last) = words
-            .iter_mut()
-            .rev()
-            .find(|word| !word.text.trim().is_empty())
-        {
-            last.text = format!("{})", last.text.trim_end());
-        }
-        lane.text = format!("({})", lane.text.trim());
+        *lane = std::mem::take(lane).bare();
     }
 }
 
@@ -1090,7 +1069,7 @@ mod tests {
         assert_eq!(lines[0].text, "Lead after");
         assert_eq!(lines[0].words.as_ref().map(Vec::len), Some(2));
         assert_eq!(lines[0].secondary.len(), 1);
-        assert_eq!(lines[0].secondary[0].text, "(Echo)");
+        assert_eq!(lines[0].secondary[0].text, "Echo");
         assert_eq!(lines[0].secondary[0].start, Duration::from_millis(1500));
         assert_eq!(
             lines[0].secondary[0].sung_end(),
@@ -1140,7 +1119,7 @@ mod tests {
                 .collect::<String>(),
             lines[0].text
         );
-        assert_eq!(lines[0].secondary[0].text, "(E)");
+        assert_eq!(lines[0].secondary[0].text, "E");
     }
 
     #[test]
@@ -1179,7 +1158,7 @@ mod tests {
         normalize(&mut lines);
 
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].secondary[0].text, "(Echo)");
+        assert_eq!(lines[0].secondary[0].text, "Echo");
         assert_eq!(lines[0].sung_end(), Some(Duration::from_secs(3)));
     }
 

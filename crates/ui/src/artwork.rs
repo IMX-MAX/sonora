@@ -100,7 +100,7 @@ thread_local! {
 }
 
 type Job = Box<dyn FnOnce() + Send>;
-type Settled = Box<dyn FnOnce(bool)>;
+type Settled = Box<dyn FnOnce(&[bool])>;
 
 #[derive(Clone, Hash)]
 struct ArtworkSource {
@@ -406,7 +406,8 @@ fn scaled(
     }
 }
 
-fn bgra(image: &mut RgbaImage) {
+/// Swaps a decoded image from RGBA to the BGRA the renderer draws from.
+pub(crate) fn bgra(image: &mut RgbaImage) {
     for pixel in image.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
@@ -1219,9 +1220,9 @@ impl Prefetch {
         }
     }
 
-    /// Tells `settled` once the rows are laid out whether every cover they asked for was
-    /// ready, as [`prefetch`] answers it.
-    pub fn on_settled(mut self, settled: impl FnOnce(bool) + 'static) -> Self {
+    /// Tells `settled` once the rows are laid out whether every cover each of them asked for
+    /// was ready, as [`prefetch`] answers it, in the order the rows were given.
+    pub fn on_settled(mut self, settled: impl FnOnce(&[bool]) + 'static) -> Self {
         self.settled = Some(Box::new(settled));
         self
     }
@@ -1246,12 +1247,13 @@ impl Element for Prefetch {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut ready = true;
-        for row in self.rows.drain(..) {
-            ready &= prefetch(row, window, cx);
-        }
+        let ready: Vec<bool> = self
+            .rows
+            .drain(..)
+            .map(|row| prefetch(row, window, cx))
+            .collect();
         if let Some(settled) = self.settled.take() {
-            settled(ready);
+            settled(&ready);
         }
         let style = Style {
             position: Position::Absolute,
@@ -1388,7 +1390,13 @@ impl Artwork {
 
     /// The corner radius a cover takes when it is given none.
     pub fn rounding(cx: &App) -> Pixels {
-        cx.theme().radius.min(ROUNDED)
+        Self::rounding_for(cx.theme())
+    }
+
+    /// `rounding` under `theme`: the theme's radius, held down so a small cover never rounds
+    /// into a circle.
+    pub fn rounding_for(theme: &crate::Theme) -> Pixels {
+        theme.radius.min(ROUNDED)
     }
 
     pub fn corner_radius(mut self, radius: Pixels) -> Self {
@@ -1472,7 +1480,7 @@ impl RenderOnce for Artwork {
         let theme = *cx.theme();
         let muted = theme.muted_foreground;
         let glyph = match accent {
-            true => legible(theme.tint.unwrap_or(theme.primary), theme.background),
+            true => legible(theme.primary, theme.background),
             false => muted.opacity(0.5),
         };
         let size = snapped(size, window);
@@ -1582,7 +1590,7 @@ impl RenderOnce for Artwork {
 fn refined<T: Styled + InteractiveElement>(mut element: T, mut caller: Interactivity) -> T {
     let mut style = std::mem::take(element.style());
     style.refine(&caller.base_style);
-    *caller.base_style = style;
+    caller.base_style = style;
     *element.interactivity() = caller;
     element
 }

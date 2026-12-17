@@ -235,5 +235,6 @@ fn metadata_hit(query: &LyricsQuery, item: &SongItem, lyrics: Lyrics) -> LyricsH
         album,
         duration: None,
         writers: Vec::new(),
+        attribution: None,
     }
 }

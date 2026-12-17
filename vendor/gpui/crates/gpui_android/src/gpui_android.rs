@@ -28,7 +28,7 @@ use gpui::{
     WindowBounds, WindowControlArea, WindowControls, WindowInsets, WindowParams, WindowVisibility,
     point, px, size,
 };
-use gpui_wgpu::{CosmicTextSystem, GpuContext, WgpuRenderer, WgpuSurfaceConfig};
+use gpui_renderer_wgpu::{CosmicTextSystem, GpuContext, WgpuRenderer, WgpuSurfaceConfig};
 use ndk::native_window::NativeWindow;
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,

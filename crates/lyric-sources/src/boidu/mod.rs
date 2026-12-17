@@ -108,6 +108,7 @@ impl LyricsProvider for Boidu {
             album: query.album.clone(),
             duration: (!query.duration.is_zero()).then_some(query.duration),
             writers: sheet.writers,
+            attribution: None,
         }])
     }
 }

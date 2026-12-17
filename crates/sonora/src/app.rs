@@ -240,6 +240,7 @@ fn run_app(
             Arc::new(jellyfin::JellyfinProvider::new()),
             Arc::new(plex::PlexProvider::new()),
             Arc::new(subsonic::SubsonicProvider::new()),
+            Arc::new(soundcloud::SoundCloudProvider::new()),
         ];
         let local_provider: Arc<dyn music::MusicProvider> = Arc::new(local::LocalProvider::new(
             dirs::cache_dir()
@@ -259,6 +260,7 @@ fn run_app(
             Arc::new(lyric_sources::lrcred::LrcRed::new(lyrics_http.clone())),
             Arc::new(lyric_sources::boidu::Boidu::new()),
             Arc::new(lyric_sources::amll::Amll::new()),
+            Arc::new(lyric_sources::unison::Unison::new(lyrics_http.clone())),
             Arc::new(lyric_sources::lrclib::LrcLib::new(lyrics_http.clone())),
             Arc::new(lyric_sources::kugou::Kugou::new(lyrics_http.clone())),
             Arc::new(lyric_sources::netease::NetEase::new(lyrics_http)),
@@ -530,9 +532,11 @@ fn open_window(cx: &mut App) {
     #[cfg(not(target_os = "macos"))]
     let traffic_lights = gpui::point(px(9.), px(9.));
     let look = settings.look();
-    let background = ui::backdrop(look.blur_window, look.transparent);
+    // A background image covers the window, so it opens opaque to the desktop.
+    let backed = settings.background_image().is_some();
+    let background = ui::backdrop(look.blur_window, look.transparent && !backed);
 
-    if let Err(error) = cx.open_window(
+    let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(placement),
             display_id,
@@ -576,9 +580,14 @@ fn open_window(cx: &mut App) {
             state::remember_window(window, cx);
             cx.new(|cx| Root::new(session, library, playback, queue, window, cx))
         },
-    ) {
-        log::error!("sonora: failed to open window: {error:#}");
-    }
+    );
+    // gpui opens the window on the app's next turn.
+    cx.spawn(async move |_| {
+        if let Err(error) = opening.await {
+            log::error!("sonora: failed to open window: {error:#}");
+        }
+    })
+    .detach();
 }
 
 // DWM only offers two rounded presets (no arbitrary radius), so the four `Rounding` choices
